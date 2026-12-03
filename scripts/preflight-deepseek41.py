@@ -32,6 +32,22 @@ def main():
             print(f'FAIL: {label}: {exc}')
             return None
 
+    if 'HEAD_NODE_IP' not in env:
+        if args.role or args.network_only:
+            parser.error('--role and --network-only apply to the Spark cluster')
+        def local_gpus():
+            rows = run('nvidia-smi', '--query-gpu=index,compute_cap,memory.total',
+                       '--format=csv,noheader,nounits').strip().splitlines()
+            devices = {int(index): (cap.strip(), int(mib))
+                       for index, cap, mib in (row.split(',') for row in rows)}
+            for index in range(3):
+                if index not in devices or devices[index][0] != '12.0':
+                    raise ValueError(f'Expected SM120 GPU {index}, found {devices}')
+            return ', '.join(f'GPU {i}: {devices[i][1]} MiB' for i in range(3))
+        check('local RTX GPUs', local_gpus)
+        check('checkpoint (48 shards)', lambda: check_model(ROOT / env['MODEL_PATH']) and 'complete')
+        return bool(errors)
+
     check('settings', lambda: check_settings(env))
     print(f'host: {socket.gethostname()}')
     check('GPU', lambda: run('nvidia-smi', '--query-gpu=name,driver_version', '--format=csv,noheader').strip())

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Downloads pinned native checkpoint, including Engram and DSpark weights.
-# Run separately on each host; no sudo, Docker, conversion or remote writes.
+# The local serving container mounts this checkpoint read-only.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 command -v hf >/dev/null || { echo 'Install huggingface_hub (hf CLI) first.' >&2; exit 1; }
@@ -31,5 +31,5 @@ print(f'Checkpoint ~475 GiB; free={free:.1f} GiB. Existing downloads can resume.
 subprocess.run(['hf', 'download', pin['repository'], '--revision', pin['revision'],
                 '--local-dir', str(destination), '--max-workers', '4'], check=True)
 check_model(destination)
-print('48 shards and Engram headers validated. For vLLM: python3 scripts/prepare-spark-ds41f.py')
+print('48 shards and Engram headers validated.')
 PY

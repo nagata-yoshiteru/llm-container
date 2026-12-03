@@ -210,12 +210,20 @@ def main():
     parser.add_argument('--wait-ready', type=int, default=900)
     parser.add_argument('--only', help='comma-separated quality/grading task IDs')
     parser.add_argument('--concurrencies', default='1,2', help='comma-separated speed phase concurrency levels')
+    parser.add_argument('--prefill-sizes', default='1024,4096,8192',
+                        help='comma-separated random word counts for the speed phase')
     args = parser.parse_args()
     try:
         concurrencies = [int(x) for x in args.concurrencies.split(',')]
         if not concurrencies or any(x < 1 for x in concurrencies): raise ValueError()
     except ValueError:
         parser.error('--concurrencies must contain positive integers')
+    try:
+        prefill_sizes = [int(size) for size in args.prefill_sizes.split(',')]
+        if any(size < 1 for size in prefill_sizes):
+            raise ValueError()
+    except ValueError:
+        parser.error('--prefill-sizes must contain positive integers')
     if args.only and set(args.only.split(',')) - (set(MATH) | set(CODE)):
         parser.error('Unknown quality task ID in --only')
     args.url = args.url.rstrip('/')
@@ -233,6 +241,8 @@ def main():
             print('Waiting for /health...', flush=True); time.sleep(10)
     save(marker, dict(timestamp=datetime.now(ZoneInfo('Asia/Tokyo')).isoformat(), model=args.model,
                      phase=args.phase, max_tokens=args.max_tokens, temperature=0,
+                     prefill_sizes=prefill_sizes if args.phase == 'speed' else None,
+                     concurrencies=concurrencies if args.phase == 'speed' else None,
                      note='Client TTFT includes queuing and first decode. Speculative decoding emits chunks; '
                           'decode tok/s is approximate. Prefill estimates are not GPU-only throughput.'))
     for route in ['/get_server_info', '/v1/models']:
@@ -254,12 +264,15 @@ def main():
         if warmup['error'] or warmup['content'].strip()!='221': raise RuntimeError('Warmup failed')
         rows = []
         words = 'forest river mountain stone blue red green winter summer autumn spring north south east west'.split()
-        for target in [1024,4096,8192]:
+        for target in prefill_sizes:
             for rep in range(2):
                 rng = random.Random(target*10+rep)
                 prompt = uuid.uuid4().hex+'\n'+ ' '.join(rng.choices(words,k=target))+'\nReply only OK.'
-                row = stream(args, f'prefill-{target}-r{rep}', prompt, 1)
+                # The streaming detokenizer can withhold a single whitespace token.
+                row = stream(args, f'prefill-{target}-r{rep}', prompt, 8, ignore_eos=True)
                 if row['error']: raise RuntimeError(row['error'])
+                if row['ttft_s'] is None:
+                    raise RuntimeError(f"{row['name']}: no visible text in the stream")
                 usage = row['usage']; cached = (usage.get('prompt_tokens_details') or {}).get('cached_tokens')
                 row['cached_prompt_tokens'] = cached
                 row['prefill_tok_s_client_estimate'] = (usage['prompt_tokens']-(cached or 0))/row['ttft_s']

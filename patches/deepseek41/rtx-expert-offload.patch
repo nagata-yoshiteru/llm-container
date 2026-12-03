@@ -1,0 +1,20 @@
+--- a/srt/utils/offloader.py
++++ b/srt/utils/offloader.py
+@@ -97,7 +97,16 @@
+         submodule_accessor: Optional[_SubmoduleAccessor] = None,
+         whitelist_param_names_creator: Optional[_WhitelistParamNamesCreator] = None,
+     ):
+-        return [self.maybe_offload_to_cpu(module) for module in all_modules_generator]
++        # V4.1 calls forward_hc_pre_from_prev directly on each decoder layer.
++        # Wrapping layer.forward therefore leaves its norm weights on the CPU.
++        # The routed experts have their own forward entry point on this TP path.
++        modules = []
++        for module in all_modules_generator:
++            experts = getattr(getattr(module, "mlp", None), "experts", None)
++            if experts is not None:
++                self.maybe_offload_to_cpu(experts)
++            modules.append(module)
++        return modules
+ 
+     def maybe_offload_to_cpu(self, module: torch.nn.Module) -> torch.nn.Module:
+         if (params := next(module.parameters(), None)) is None:

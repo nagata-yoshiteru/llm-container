@@ -14,13 +14,14 @@ spec.loader.exec_module(bench)
 
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--target-tokens', type=int, default=261120)
+p.add_argument('--timeout', type=int, default=1200, help='request timeout in seconds')
 p.add_argument('--output-dir', type=Path, required=True)
 opts = p.parse_args()
 out = opts.output_dir
 out.mkdir(exist_ok=True)
 if (out / 'context-smoke.json').exists():
     p.error('Result already exists')
-args = SimpleNamespace(url='http://127.0.0.1:8910', timeout=1200, output_dir=out)
+args = SimpleNamespace(url='http://127.0.0.1:8910', timeout=opts.timeout, output_dir=out)
 with bench.request(args.url, '/get_server_info') as r:
     info = json.load(r)
 args.model = info['served_model_name']

@@ -27,9 +27,12 @@ def tree_hash(root):
     return digest.hexdigest()
 
 
-def sources():
+def sources(*, recipe_only=False):
     CACHE.mkdir(parents=True, exist_ok=True)
-    for name, key in [('upstream', 'recipe'), ('nccl', 'nccl')]:
+    inputs = [('upstream', 'recipe')]
+    if not recipe_only:
+        inputs.append(('nccl', 'nccl'))
+    for name, key in inputs:
         pin = LOCK[key]
         destination, receipt = CACHE / name, CACHE / f'{name}.json'
         if destination.exists():
@@ -56,6 +59,8 @@ def sources():
         finally:
             if temp.exists():
                 shutil.rmtree(temp)
+    if recipe_only:
+        return
     patch = ROOT / 'patches/deepseek41/nccl-dual-pci-domain.patch'
     if hashlib.sha256(patch.read_bytes()).hexdigest() != LOCK['nccl_patch']['sha256']:
         raise ValueError('NCCL patch checksum mismatch')
@@ -89,11 +94,12 @@ def pack(role):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--pack', choices=ROLES, help='pack only this local node (requires numpy and the downloaded model)')
+    parser.add_argument('--recipe-only', action='store_true', help='prepare the RTX build context without Spark NCCL')
     args = parser.parse_args()
     if args.pack:
         pack(args.pack)
     else:
-        sources()
+        sources(recipe_only=args.recipe_only)
 
 
 if __name__ == '__main__':

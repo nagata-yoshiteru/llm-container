@@ -1,124 +1,65 @@
-# DeepSeek V4.1 Flash UNCENSORED / vLLM on 3 DGX Sparks
+# DeepSeek V4.1 Flash 1017 を RTX PRO 6000 Blackwell 3枚で配信する
 
-DeepSeek V4.1 Flash 1017 のネイティブ FP8/FP4 checkpoint を、DGX Spark 3台の vLLM（TP=3）で配信する。
-このブランチで使うプロファイルは **4 KiBカーネル・1,048,576トークン・最大2件同時**。
-OpenAI互換APIはheadの `:8910/v1`、モデル名は `deepseek-v4.1-flash-1017-uncensored`。
-vLLMのビルド・配布・起動はheadの `bin/spark` で操作する。リポジトリ直下のDocker Composeは旧SGLangへの切り戻しに使う。
+単一の x86_64 ホストで SGLang を起動し、3枚の SM120 GPU に tensor parallelism（TP=3）で重みを分割する。OpenAI 互換 API は `http://127.0.0.1:8910/v1`、モデル名は `deepseek-v4.1-flash-1017-uncensored`。チェックポイントは [dealignai のネイティブ FP8 / FP4 版](https://huggingface.co/dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-FP8/tree/c19ca5ca4eaeb79d29fdf08aea8327da95b1116a) に固定している。
 
-上流の `spark-ds41f-1120`（`d3d40d941f2752fea95aa770eb10d41b5ad5aa1a`）を
-3台の `.cache/spark-ds41f-1120` に配置する。管理系は `enP7s7`、TP=3 の通信は
-各辺2経路の RoCE triangle。各ノードの既存の dealignai FP8/FP4 重みを直接読み、
-head のポートとモデル名はこのリポジトリの `.env` から引き継ぐ。
-キャッシュとコンテナ名は vLLM 専用。起動とメモリ監視には上流の `bin/spark` を使う。
+## メモリの割り当て
 
-| プロファイル（上流 checkout の config/ 内） | ホストページ | 1リクエストの上限 | 最大同時シーケンス | rankごとのKV |
-| --- | ---: | ---: | ---: | ---: |
-| `llm-4k-1m-x2.local.json`（今回の切り替え用） | 4 KiB | 1,048,576 | 2 | 2.20 GiB |
-| `llm-1m.local.json` | 64 KiB + Memory Saver | 1,048,576 | 8 | 4.90625 GiB |
-| `llm-256k.local.json` | 4 KiB | 262,144 | 8 | 2.20 GiB |
+このホストは各 GPU が 97,887 MiB（95.6 GiB）、ホスト RAM が 122 GiB。Engram 約189 GiB はローカル NVMe 上の safetensors から必要な行だけを読む。元のチェックポイント約475 GiB を1セット置けばよく、起動時の pack は不要。
 
-コンテキスト長には出力も含む。今回の4 KiB設定では最大2件を保持し、prefillは同時1件・1バッチ最大4,096トークン。
-1M×2件はKV容量上の見積もりで、dealignai重みでの長文prefill・同時生成は切り替え後に検証する。
-[上流のリリースと各shapeの容量](https://github.com/christopherowen/spark-ds41f/tree/spark-ds41f-1120)
+4枚の RTX での公開例と、TP=3 で attention head をパディングする MiaAI-Lab の実装を組み合わせる。後者の常駐重みの見積もりは約101 GiB/rank。DeepSeek の decoder は専用メソッド経由で正規化層を呼ぶため、CPU offload の対象を routed experts に限定する。既定は 16 GiB/rank（計48 GiB が目安）、入力と出力の合計で1,048,576トークン、同時実行1件、prefill は512トークンずつ。KV・一時領域のために CUDA graph と投機的デコードは無効にしている。[RTX の実行例](https://github.com/sybil-solutions/deepseek-v4.1-flash-4x-rtx-pro-6000) · [固定版の TP3 レシピ](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-DGX-Sparks/tree/64b02dea8681fb1d8e3a659ea432a8e9e9ba3995)
 
-## 3台の準備
+## 4K 設定での実機結果（2026-11-24）
 
-全台で同じユーザー、同じリポジトリパス（例 `~/repos/llm-container`）を使う。各ノードのNVMeに同じrevisionの重みを置く。headからは自分自身を含む3ホストに名前でSSH接続できること。
+全48 shard のヘッダーを検査し、全40層の重みロードは各 rank 約67秒。両 Engram 層は各 rank で NVMe バックエンドを使用した。本番の chat completions で「19 + 23」に `42`、「日本の首都」に「東京」と応答した。
 
-| rank | role | SSH名 | f0 の接続先 | f1 の接続先 |
-| ---: | --- | --- | --- | --- |
-| 0 | head | `spark-a814` | worker2 | worker1 |
-| 1 | worker1 | `spark-aa30` | head | worker2 |
-| 2 | worker2 | `spark-d544` | worker1 | head |
+| 同時1件、thinking 無効 | 実測 |
+| --- | ---: |
+| GPU 0 / 1 / 2 の使用量（短い生成後、ホスト上の他プロセスを含む） | 87,870 / 87,848 / 87,842 MiB |
+| 同時点のホスト MemAvailable / swap 使用量 | 約31 GiB / 5.6 GiB |
+| 入力19・出力64トークン、localhost で最初の本文を受信 | 0.76秒 |
+| 同リクエストの開始からストリーム完了まで | 22.17秒（出力 2.89 tok/s） |
 
-**新規checkout**では、[.env.example](.env.example) を `.env` にコピーし、各台の `ip -4 addr show dev enP7s7` で確認した管理IPを3台共通の値として記入する。
-生成スクリプトが使うのはテンプレート冒頭のモデル、API、IP、インターフェースの項目。コンテキスト長・並列数・KV容量はプロファイルで選ぶ。
-重みの初回取得には `hf` CLIと各台に約475 GiB（ビルド・キャッシュは別途）が必要。
-各台で `./scripts/fetch-model.sh` を実行すると固定revisionを取得する。[モデルカード](https://huggingface.co/dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-FP8/tree/c19ca5ca4eaeb79d29fdf08aea8327da95b1116a)
+速度はウォーム状態で英語の数え上げを1回計測した値。長文と並列負荷は未計測。
 
-**既存の3台**には重み・`.env`・生成済みのプロファイルを配置済み。新規セットアップ時やDHCPで管理IPが変わったときは、各台で以下を実行する。
-スクリプトは config/index のハッシュ、48 shard のヘッダーとサイズ、管理IP、
-各HCAのRoCEv2 GIDとサブネットを検査する。ローカルのチェックアウトに生成するJSONには
-接続情報とモデルの場所だけが入り、HFトークンは含めない。
+## 1M 設定での実機結果（2026-12-01）
+
+SGLang の起動ログでコンテキスト上限と KV プールがともに1,048,576トークンであることを確認した。prefill を2,048トークンずつにすると約72万トークン処理した時点で attention の一時バッファ確保に失敗したため、既定を512にした。
+
+512トークンずつの prefill で実入力1,047,536トークンを処理し、最初の本文まで25分9秒。入力の中央に埋め込んだコード `72619384` に対し `72619384.` と返した。番号は一致し、末尾のピリオドのため完全一致判定は不合格だった。
+
+同じ設定で速度ベンチを各条件2回実行した。約1K・4K・8K入力の最初の本文までは約1.8・4.9〜5.0・9.2秒。256トークン生成の実効速度は1件送信、2件同時送信ともに合計約2.93 tok/s。2件同時送信では、後に処理したリクエストの最初の本文まで約88秒だった。
+
+## 起動
+
+Docker Compose、NVIDIA CDI、Python 3.12 以降と Hugging Face CLI（`hf`）を使う。新規 checkout では以下を実行する。既に重みがある場合は `.env` の `MODEL_PATH` にそのディレクトリを指定する。
 
 ```bash
-cd ~/repos/llm-container
-python3 scripts/prepare-spark-ds41f.py
+cp .env.example .env
+docker run --rm --device nvidia.com/gpu=all ubuntu:latest nvidia-smi -L
+python3 scripts/prepare-deepseek41-tp3.py --recipe-only
+docker compose build llm
+./scripts/fetch-model.sh
+./scripts/preflight.sh
+docker compose up -d llm
+docker compose logs -f llm
 ```
 
-以降の `bin/spark` コマンドはheadから実行する。
+初回の重みロードとカーネルコンパイル後に短い生成を自動で試す。ログの `Fresh inference passed` と `.cache/rtx6000/state/smoke.json` でその回の応答を確認できる。
 
 ```bash
-cd ~/repos/llm-container
-cd .cache/spark-ds41f-1120
-profile=config/llm-4k-1m-x2.local.json
-bin/spark --cluster-config "$profile" doctor
-bin/spark --cluster-config "$profile" render spark-a814
-bin/spark --cluster-config "$profile" cluster start  # 計画の表示
+curl -fsS http://127.0.0.1:8910/v1/models
+curl -fsS http://127.0.0.1:8910/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"deepseek-v4.1-flash-1017-uncensored","messages":[{"role":"user","content":"19+23?"}],"max_tokens":32,"chat_template_kwargs":{"thinking":false}}'
+docker compose stop llm
 ```
 
-`doctor` の既知の差分は、上流のGLP用環境変数2個と `serve_args`。
-このサイトは既存のdealignaiモデルを1つのAPI名で提供し、GLPベクトルを追加しない。
+以前の DGX Spark 3台構成は [旧手順](README.deepseek41-spark.md) を参照。
 
-## メンテナンスに入る前の確認
+## 再起動後に rootless Docker が GPU を見つけられない場合
 
-- 各台でSSHユーザーをrootful Dockerのグループに追加する（例 `sudo usermod -aG docker y_nagata`）。上流CLIがSSH越しに行うホスト検査・メモリ監視サービスの起動停止に非対話sudoを許可し、新しいログインセッションで確認する。headのシェルでrootlessの `DOCKER_HOST` を設定している場合は `unset DOCKER_HOST`。Dockerグループにはホストのroot相当の操作権限がある。
-- TP3はディスプレイ用の予約メモリに重みの一部を置くため、各台で `sudo cat /sys/module/nvidia_drm/parameters/modeset` を確認する。2026-11-21時点で3台とも `nvidia-drm-options-modeset0` が導入済みで、起動時の設定は `modeset=0`。実行中の値はrootで読み取る。上流は7.0系でメモリ逼迫時のRDMA登録失敗を避けるため `kho=off` も使う。worker2のみ設定済み。[上流のホスト設定・復元手順](https://github.com/christopherowen/spark-ds41f/blob/spark-ds41f-1120/docs/setup.md)
-- 今回の `llm-4k-1m-x2.local.json` は各台の `getconf PAGESIZE` が `4096` の状態で使う。同じカーネルで上流の256K設定に戻す場合は `config/llm-256k.local.json` を選ぶ。上流の4 KiB検証カーネルは `7.0.0-1019-nvidia`。
-- 別構成の `llm-1m.local.json` を選ぶ場合のみ、上流の検証組合せは `7.0.0-1019-nvidia-64k`、driver 580.178.04、署名済みMemory Saver 0.4.1。各台の `getconf PAGESIZE` が `65536`、`sudo cat /sys/module/nvidia_uvm/parameters/uvm_pack_sysmem_leaf_tables` が `Y` であることを確認する。
+ホストの `nvidia-ctk cdi list` には3枚が出るのに Docker が `unresolvable CDI devices` を返す場合は、`journalctl --user -u docker -b` と `systemctl status nvidia-cdi-refresh.service` の時刻を比較する。このホストでは Docker が `/var/run/cdi` をスキップした6秒後に NVIDIA が定義を生成していた。
 
-```bash
-# headの新しいログインセッションで、ビルド用Dockerと各SSH先の権限を確認
-unset DOCKER_HOST
-docker info --format '{{.ServerVersion}}'
-for host in spark-a814 spark-aa30 spark-d544; do
-  ssh -o BatchMode=yes "$host" 'hostname && docker info --format "{{.ServerVersion}}" && sudo -n true && sudo -n cat /sys/module/nvidia_drm/parameters/modeset' || break
-done
-```
+`/run/cdi/nvidia.yaml` の生成後、`docker ps` で他のワークロードへの影響を確認してから `systemctl --user restart docker.service` を実行する。上記の GPU 確認コマンドで3枚が見えたら `docker compose up -d llm` で復旧できる。
 
-## 切り替え（メンテナンス中に実行）
-
-1. リクエスト終了後、各ホストの `~/repos/llm-container` で、対応する1行を実行してSGLangを停止する。コンテナは残るので、同じものを切り戻しに使える。
-
-   ```bash
-   sudo docker compose --profile head stop head           # spark-a814
-   sudo docker compose --profile worker1 stop worker1     # spark-aa30
-   sudo docker compose --profile worker2 stop worker2     # spark-d544
-   ```
-
-   ホスト設定を変える場合はこの停止中に行う。`modeset=N` の台では上流手順で
-   `sudo apt-get purge nvidia-drm-options-modeset0`、`sudo update-initramfs -u -k all` を実行する。
-   headとworker1で上流と同じ `kho=off` に揃える場合は `sudo apt-get install nvidia-spark-grub-kho` と `sudo update-grub` も実行する。
-   変更した台を再起動し、`modeset` が `Y`、`getconf PAGESIZE` が `4096`、管理IPが各台の `.env` と一致することを確認する。
-   DHCPアドレスが変わった場合は全台の `.env` を揃えて設定を再生成する。
-
-2. 選んだプロファイルのホスト準備後、headでビルド・配布する。ビルドは空き64 GiB以上とGPUを使用する。イメージは全プロファイル共通。3台に同じコミットとサイト設定があるため、配布対象はイメージだけ。
-
-   ```bash
-   cd ~/repos/llm-container/.cache/spark-ds41f-1120
-   profile=config/llm-4k-1m-x2.local.json
-   bin/spark --cluster-config "$profile" build prepare &&
-   bin/spark --cluster-config "$profile" build image --apply &&
-   bin/spark --cluster-config "$profile" build distribute --apply
-   ```
-
-3. headで起動計画とホストの警告を確認する。選んだページサイズ、ドライバ、メモリ監視、RoCE、イメージを確認したら起動する。初回JITが完了したら、モデル名と短い生成を確認する。
-
-   ```bash
-   bin/spark --cluster-config "$profile" cluster start
-   bin/spark --cluster-config "$profile" cluster start --apply
-   curl -fsS http://127.0.0.1:8910/v1/models
-   curl -fsS http://127.0.0.1:8910/v1/chat/completions \
-     -H 'Content-Type: application/json' \
-     -d '{"model":"deepseek-v4.1-flash-1017-uncensored","messages":[{"role":"user","content":"19+23? Reply with the number."}],"max_tokens":32,"chat_template_kwargs":{"thinking":false}}'
-   ```
-
-   1M×2の受け入れ確認では、異なる長文でまず1件を完走させ、次に1件目の生成中に2件目を投入する。各件は入力と出力を合わせて1,048,576トークン以内とし、両方の完了と各ノードの空きメモリを記録する。
-
-## 切り戻し
-
-headで起動に使った `profile` を指定して `bin/spark --cluster-config "$profile" cluster stop --apply`。
-3台のvLLM停止を確認する。64 KiBに移行したホストも元の検証環境へ戻す場合は、上流の復元手順で元の4 KiBカーネルを選んでから再起動する。
-各ホストの `~/repos/llm-container` で `sudo docker compose --profile worker2 start worker2`、
-`sudo docker compose --profile worker1 start worker1`、`sudo docker compose --profile head start head`
-の順に、対応する1行だけを実行する。headで `curl -fsS http://127.0.0.1:8910/health` を確認する。
+このホストの `~/.config/systemd/user/docker.service.d/50-wait-nvidia-cdi.conf` には、Docker 起動前に定義ファイルを最大30秒待つ設定を追加した。時間内に定義ができなければ Docker 自体は起動する。
