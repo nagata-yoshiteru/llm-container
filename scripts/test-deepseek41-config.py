@@ -27,39 +27,6 @@ class Configuration(unittest.TestCase):
             cls.composes[role] = json.loads(subprocess.check_output(
                 ['docker', 'compose', '-f', 'compose.spark.yml', '--env-file', 'presets/deepseek41-spark.env', '--profile', role, 'config', '--format', 'json'], cwd=ROOT, text=True))
 
-    def test_single_host_rtx_defaults(self):
-        config = json.loads(subprocess.check_output(
-            ['docker', 'compose', '--env-file', '.env.example', 'config', '--format', 'json'],
-            cwd=ROOT, text=True))
-        self.assertEqual(set(config['services']), {'llm'})
-        service = config['services']['llm']
-        env = service['environment']
-        self.assertEqual(service['platform'], 'linux/amd64')
-        self.assertEqual({device['source'] for device in service['devices']},
-                         {f'nvidia.com/gpu={rank}' for rank in range(3)})
-        self.assertEqual((env['NNODES'], env['TP_SIZE'], env['DSV41_TP_PAD']), ('1', '3', '1'))
-        self.assertEqual(env['OFFLOAD_MODE'], 'nvme')
-        self.assertEqual(env['DSV41_RESIDENT_SCALES'], '0')
-        self.assertNotIn('NCCL_P2P_DISABLE', env)
-        self.assertNotIn('DIST_INIT_ADDR', env)
-        boot_path = ROOT / '.cache/deepseek41-tp3/upstream/boot.py'
-        with patch.dict(os.environ, env, clear=True):
-            spec = importlib.util.spec_from_file_location('rtx_boot', boot_path)
-            boot = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(boot)
-            with patch.object(boot, '_gpu_lines', return_value=['RTX PRO 6000'] * 3), \
-                 patch.object(boot, 'save'), \
-                 patch.object(boot.subprocess, 'Popen', side_effect=InterruptedError) as launch:
-                with self.assertRaises(InterruptedError):
-                    boot.serve()
-            argv = launch.call_args.args[0]
-            self.assertEqual(argv[argv.index('--tp') + 1], '3')
-            self.assertEqual(argv[argv.index('--cpu-offload-gb') + 1], '16')
-            self.assertEqual(json.loads(argv[argv.index('--model-loader-extra-config') + 1]),
-                             {'enable_multithread_load': False})
-            self.assertNotIn('--dist-init-addr', argv)
-            self.assertNotIn('--speculative-algorithm', argv)
-
     def test_profiles_and_runtime_contract(self):
         for rank, role in enumerate(ROLES):
             services = self.composes[role]['services']

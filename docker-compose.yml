@@ -1,12 +1,8 @@
 services:
   llm:
-    image: llm-deepseek41:sm120-tp3
+    image: llm-ergo:b12939-cuda12.8
+    build: ./docker/ergo
     platform: linux/amd64
-    build:
-      context: ./.cache/deepseek41-tp3/upstream
-      dockerfile: ../../../Dockerfile.rtx6000
-      additional_contexts:
-        local_patches: ./patches/deepseek41
     init: true
     devices:
       - nvidia.com/gpu=0
@@ -14,45 +10,39 @@ services:
       - nvidia.com/gpu=2
     ports:
       - "127.0.0.1:${HOST_PORT:-8910}:8910"
-    shm_size: 8gb
-    environment:
-      MODEL_PATH: /model
-      DSV41_SOURCE: /model
-      SERVED_MODEL_NAME: ${SERVED_MODEL_NAME:-deepseek-v4.1-flash-1017-uncensored}
-      SERVER_PORT: "8910"
-      SKIP_PREPARE: "1"
-      HF_HUB_OFFLINE: "1"
-      TRANSFORMERS_OFFLINE: "1"
-      SMOKE_QUICK: "1"
-      WARMUP: "0"
-      NNODES: "1"
-      TP_SIZE: "3"
-      EP_SIZE: "1"
-      DSV41_TP_PAD: "1"
-      OFFLOAD_MODE: nvme
-      SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE: "0"
-      DSV41_CACHE_GIB: "0"
-      DSV41_RESIDENT_SCALES: "0"
-      DSV41_IO_THREADS: "8"
-      DSV41_SERIAL_WEIGHT_LOAD: "1"
-      SPEC_ALGO: "off"
-      MAX_RUNNING_REQUESTS: "1"
-      CONTEXT_LENGTH: ${CONTEXT_LENGTH:-1048576}
-      MAX_TOTAL_TOKENS: ${CONTEXT_LENGTH:-1048576}
-      CHUNKED_PREFILL_SIZE: ${CHUNKED_PREFILL_SIZE:-512}
-      EXTRA_SGLANG_ARGS: >-
-        --cpu-offload-gb ${CPU_OFFLOAD_GB:-16}
-        --model-loader-extra-config {"enable_multithread_load":false}
-        --cuda-graph-backend-decode disabled --cuda-graph-backend-prefill disabled
-        --disable-custom-all-reduce --watchdog-timeout 1800
-      CUDA_DEVICE_ORDER: PCI_BUS_ID
-      SGLANG_FLASHINFER_MOE_FUSED_FINALIZE: "0"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8910/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15m
     volumes:
       - type: bind
-        source: ${MODEL_PATH:-./models/DeepSeek-V4.1-Flash-1017-UNCENSORED-FP8}
+        source: ${ERGO_MODEL_DIR:-./models/ergo}
         target: /model
         read_only: true
         bind:
           create_host_path: false
-      - ./.cache/rtx6000/state:/state
-      - ./.cache/rtx6000/kernels:/root/.cache
+    command:
+      - --model
+      - /model/Ergo-IQ2_XXS-Q2_K-llama.gguf
+      - --alias
+      - ergo
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8910"
+      - --ctx-size
+      - "${ERGO_CTX:-131072}"
+      - --parallel
+      - "1"
+      - --split-mode
+      - layer
+      - --fit
+      - "on"
+      - --fit-target
+      - "4096"
+      - --ubatch-size
+      - "128"
+      - --load-mode
+      - none
+      - --jinja

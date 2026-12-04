@@ -1,0 +1,9 @@
+[Unit]
+Description=Ergo API on Tailscale IPv4 %i
+
+[Socket]
+ListenStream=%i:8910
+FreeBind=yes
+
+[Install]
+WantedBy=sockets.target
