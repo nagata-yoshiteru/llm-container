@@ -50,34 +50,15 @@ rootful Docker を使用する。コミット・pull・ビルド・再起動は�
 
 ケーブル3本で三角形を作る。各機の f0 / f1 が別々の隣に向く。
 物理ポート1つにつき PCIe root が2つ (`enp1s0f*` = root 0、`enP2p1s0f*` = root 1) なので、
-ケーブル1本に subnet を2つ割り当てる。ホスト部は機体番号 (head .1 / worker1 .2 / worker2 .3)。IP は例。
+ケーブル1本に subnet を2つ割り当てる。各辺で重複しない2つの /24 を選ぶ。
 
 | ケーブル | root 0 (enp1s0f*) | root 1 (enP2p1s0f*) |
 | --- | --- | --- |
-| head f1 ─ worker1 f0 | 192.168.0.0/24 | 192.168.1.0/24 |
-| worker1 f1 ─ worker2 f0 | 192.168.2.0/24 | 192.168.3.0/24 |
-| worker2 f1 ─ head f0 | 192.168.4.0/24 | 192.168.5.0/24 |
+| head f1 ─ worker1 f0 | サブネットA | サブネットB |
+| worker1 f1 ─ worker2 f0 | サブネットC | サブネットD |
+| worker2 f1 ─ head f0 | サブネットE | サブネットF |
 
-| 機体 | enp1s0f0np0 | enP2p1s0f0np0 | enp1s0f1np1 | enP2p1s0f1np1 |
-| --- | --- | --- | --- | --- |
-| head | 192.168.4.1 | 192.168.5.1 | 192.168.0.1 | 192.168.1.1 |
-| worker1 | 192.168.0.2 | 192.168.1.2 | 192.168.2.2 | 192.168.3.2 |
-| worker2 | 192.168.2.3 | 192.168.3.3 | 192.168.4.3 | 192.168.5.3 |
-
-各機の `/etc/netplan/40-cx7.yaml` をこの表の4本で置き換える (MTU は4本とも9000)。
-他の netplan ファイルや NM 接続が同じ IF を掴んでいないこと
-(`nmcli -t -f NAME,DEVICE con show`)。1 IF に IPv4 は1つだけ。
-
-```yaml
-network:
-  version: 2
-  renderer: NetworkManager
-  ethernets:
-    enp1s0f0np0:   {addresses: [192.168.4.1/24], mtu: 9000}   # head の例
-    enP2p1s0f0np0: {addresses: [192.168.5.1/24], mtu: 9000}
-    enp1s0f1np1:   {addresses: [192.168.0.1/24], mtu: 9000}
-    enP2p1s0f1np1: {addresses: [192.168.1.1/24], mtu: 9000}
-```
+各機の `/etc/netplan/40-cx7.yaml` には、上の表に従い各インターフェースにローカルIPv4を1つとMTU 9000を設定する。例えばheadのf0にはE・F、f1にはA・Bのアドレスを使う。他のnetplanファイルやNM接続が同じインターフェースを使用していないことを `nmcli -t -f NAME,DEVICE con show` で確認する。
 
 ```bash
 sudo chmod 600 /etc/netplan/40-cx7.yaml && sudo netplan try   # 疎通が切れても120秒で戻る

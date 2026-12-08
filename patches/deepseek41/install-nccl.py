@@ -9,7 +9,8 @@ source = Path('/tmp/libnccl.so.2.30.7')
 data = source.read_bytes()
 if data[:6] != b'\x7fELF\x02\x01' or int.from_bytes(data[18:20], 'little') != 183:
     raise RuntimeError('Expected AArch64 ELF64 NCCL')
-for marker in (b'IB_SUBNET_AWARE_ROUTING', b'IB_EXTENDED_IPV4_GIDS', b'IB_PRESERVE_PCI_DOMAIN'):
+for marker in (b'IB_SUBNET_AWARE_ROUTING', b'IB_EXTENDED_IPV4_GIDS', b'IB_PRESERVE_PCI_DOMAIN',
+               b'SWITCHLESS_RING_ONLY', b'NET_HOST_REGISTER'):
     if marker not in data:
         raise RuntimeError(f'Missing NCCL patch marker {marker!r}')
 destination = Path(sysconfig.get_path('purelib')) / 'nvidia/nccl/lib/libnccl.so.2'

@@ -12,9 +12,9 @@ import tarfile
 import tempfile
 from urllib.request import urlopen
 
-from deepseek41_config import ROOT, LOCK, ROLES, read_env, check_model, check_packed
+from deepseek41_config import ROOT, LOCK, ROLES, TP_SIZE, read_env, check_settings, check_model, check_packed
 
-CACHE = ROOT / '.cache/deepseek41-tp3'
+CACHE = ROOT / '.cache/deepseek41-tp4'
 
 
 def tree_hash(root):
@@ -65,12 +65,13 @@ def sources():
 
 def pack(role):
     env = read_env()
+    check_settings(env)
     model, destination = ROOT / env['MODEL_PATH'], ROOT / env['ENGRAM_PATH']
     config = check_model(model)
     rank = ROLES.index(role)
     destination.mkdir(parents=True, exist_ok=True)
     receipt = destination / f'provenance-r{rank}.json'
-    targets = [destination / f'engram-l{layer}-r{rank}of3.bin' for layer in (1, 14)]
+    targets = [destination / f'engram-l{layer}-r{rank}of{TP_SIZE}.bin' for layer in (1, 14)]
     if any(path.exists() for path in targets):
         if not receipt.exists() or json.loads(receipt.read_text()) != LOCK['model']:
             raise ValueError('Existing Engram pack has unknown provenance; use a fresh ENGRAM_PATH')
@@ -82,7 +83,7 @@ def pack(role):
         return
     sources()
     subprocess.run([sys.executable, str(CACHE / 'upstream/scripts/pack_engram.py'),
-                    '--model', str(model), '--out', str(destination), '--rank', str(rank), '--tp', '3'], check=True)
+                    '--model', str(model), '--out', str(destination), '--rank', str(rank), '--tp', str(TP_SIZE)], check=True)
     check_packed(destination, config, rank)
 
 

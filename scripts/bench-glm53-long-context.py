@@ -47,8 +47,12 @@ def main():
     parser.add_argument("--input-tokens", type=int, default=1040384)
     parser.add_argument("--output-tokens", type=int, default=2048)
     parser.add_argument("--concurrencies", type=int, nargs="+", default=[1, 2, 3])
-    parser.add_argument("--memory-hosts", nargs="*", default=["192.168.4.1", "192.168.4.2", "192.168.4.3"])
+    parser.add_argument("--memory-hosts", nargs="*", help="SSH hosts for memory sampling (defaults to the three management IPs in .env)")
     args = parser.parse_args()
+    if args.memory_hosts is None:
+        from deepseek41_config import ROOT, read_env
+        env = read_env() if (ROOT / ".env").is_file() else {}
+        args.memory_hosts = [env[key] for key in ("HEAD_NODE_IP", "WORKER1_NODE_IP", "WORKER2_NODE_IP") if env.get(key)]
     if args.input_tokens < 4096 or args.output_tokens < 1 or any(c < 1 or c > 8 for c in args.concurrencies):
         parser.error("Use input >=4096, positive output, and concurrency 1..8")
     args.output_dir.mkdir(parents=True, exist_ok=True)

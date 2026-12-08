@@ -11,7 +11,26 @@ LOCK_PATH = ROOT / 'patches/deepseek41/source-lock.json'
 if not LOCK_PATH.exists():
     LOCK_PATH = Path('/opt/llm/source-lock.json')
 LOCK = json.loads(LOCK_PATH.read_text())
-ROLES = ('head', 'worker1', 'worker2')
+ROLES = ('head', 'worker1', 'worker2', 'worker3')
+TP_SIZE = len(ROLES)
+# f0 reaches the next rank. Preserve the three-node fabric addresses where possible.
+F0_SUBNET = (4, 2, 6, 0)
+HOST_OCTET = (1, 3, 2, 4)
+
+
+def ring_links(rank):
+    """Return (subnet octet, peer rank) in f0 then f1 PCI-domain order."""
+    previous, following = (rank - 1) % TP_SIZE, (rank + 1) % TP_SIZE
+    return [(base + domain, peer)
+            for base, peer in ((F0_SUBNET[rank], following), (F0_SUBNET[previous], previous))
+            for domain in (0, 1)]
+
+
+def fabric_subnets(env):
+    network = ipaddress.IPv4Network(env['NCCL_IB_ADDR_RANGE'])
+    if network.prefixlen != 21:
+        raise ValueError('NCCL_IB_ADDR_RANGE must be a /21 containing eight /24 subnets')
+    return tuple(network.subnets(new_prefix=24))
 
 
 def read_env(path=ROOT / '.env'):
@@ -28,9 +47,9 @@ def read_env(path=ROOT / '.env'):
 
 
 def check_settings(env):
-    for key, expected in {'TP_SIZE': '3', 'NNODES': '3', 'EP_SIZE': '1',
+    for key, expected in {'TP_SIZE': str(TP_SIZE), 'NNODES': str(TP_SIZE), 'EP_SIZE': '2',
                           'OFFLOAD_MODE': 'nvme', 'DSV41_CACHE_GIB': '0',
-                          'DSV41_RESIDENT_SCALES': '0', 'DSV41_TP_PAD': '1'}.items():
+                          'DSV41_RESIDENT_SCALES': '0', 'DSV41_TP_PAD': '0'}.items():
         if env.get(key) != expected:
             raise ValueError(f'{key} must be {expected} for this profile')
     for key in ('MODEL_REPO', 'MODEL_REVISION'):
@@ -38,8 +57,8 @@ def check_settings(env):
         if env.get(key) != expected:
             raise ValueError(f'{key} does not match source-lock.json')
     addresses = [ipaddress.IPv4Address(env[f'{role.upper()}_NODE_IP']) for role in ROLES]
-    if len(set(addresses)) != 3:
-        raise ValueError('Three distinct management addresses are required')
+    if len(set(addresses)) != TP_SIZE:
+        raise ValueError('Four distinct management addresses are required')
     context, pool = int(env['CONTEXT_LENGTH']), int(env['MAX_TOTAL_TOKENS'])
     if not 4096 <= context <= 262144 or pool < context or pool > 750000:
         raise ValueError('Require 4096 <= context <= 262144 and context <= KV pool <= 750000')
@@ -96,9 +115,11 @@ def check_model(root):
 
 
 def check_packed(directory, config, rank):
+    if rank not in range(TP_SIZE):
+        raise ValueError(f'NODE_RANK must be in 0..{TP_SIZE - 1}')
     for layer, rows in zip((1, 14), config['text_config']['engram_num_embeddings']):
-        path = Path(directory) / f'engram-l{layer}-r{rank}of3.bin'
-        lo, hi = rows * rank // 3, rows * (rank + 1) // 3
+        path = Path(directory) / f'engram-l{layer}-r{rank}of{TP_SIZE}.bin'
+        lo, hi = rows * rank // TP_SIZE, rows * (rank + 1) // TP_SIZE
         with path.open('rb') as handle:
             actual = struct.unpack('<6Q', handle.read(48))
         if actual != (0x31344E4531565344, layer, lo, hi, rows, 264):
@@ -138,8 +159,6 @@ if __name__ == '__main__':
     check_settings(os.environ)
     config = check_model(os.environ['MODEL_PATH'])
     rank = int(os.environ['NODE_RANK'])
-    if rank not in range(3):
-        raise ValueError('NODE_RANK must be 0, 1 or 2')
     check_packed(os.environ['DSV41_PACKED_DIR'], config, rank)
     # stdout is consumed by the shell wrapper, so print only the GID index.
     print(gid_index(os.environ['NCCL_IB_HCA'], os.environ.get('NCCL_IB_GID_INDEX', '')))

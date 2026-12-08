@@ -7,7 +7,7 @@ import socket
 import subprocess
 import sys
 
-from deepseek41_config import ROOT, ROLES, read_env, check_settings, check_model, check_packed, gid_index
+from deepseek41_config import ROOT, ROLES, HOST_OCTET, fabric_subnets, ring_links, read_env, check_settings, check_model, check_packed, gid_index
 
 
 def run(*args):
@@ -48,19 +48,20 @@ def main():
             check(f'management {peer}', lambda p=peer: run('ping', '-c', '1', '-W', '2', env[f'{p.upper()}_NODE_IP']).splitlines()[-1])
     interfaces = env['ROCE_IF_NAME'].split(',')
     # Ordered f0 root0/root1, f1 root0/root1; verify both subnet and peer identity.
-    expected = ((4, 5, 0, 1), (0, 1, 2, 3), (2, 3, 4, 5))[rank]
-    peers = ((3, 3, 2, 2), (1, 1, 3, 3), (2, 2, 1, 1))[rank]
     if len(interfaces) != 4:
         print('FAIL: expected four RoCE interfaces')
         return 1
-    for interface, subnet, peer in zip(interfaces, expected, peers):
-        def link(interface=interface, subnet=subnet, peer=peer):
+    subnets = fabric_subnets(env)
+    for interface, (subnet, peer_rank) in zip(interfaces, ring_links(rank)):
+        own_ip = str(subnets[subnet][HOST_OCTET[rank]])
+        peer_ip = str(subnets[subnet][HOST_OCTET[peer_rank]])
+        def link(interface=interface, own_ip=own_ip, peer_ip=peer_ip):
             info = next(x for x in addresses if x['ifname'] == interface)
             ipv4 = [(x['local'], x['prefixlen']) for x in info['addr_info']]
-            if ipv4 != [(f'192.168.{subnet}.{rank+1}', 24)] or info['mtu'] != 9000:
+            if ipv4 != [(own_ip, 24)] or info['mtu'] != 9000:
                 raise ValueError(f'Expected one /24 IP and MTU 9000; got {ipv4}, MTU={info["mtu"]}')
-            run('ping', '-M', 'do', '-c', '1', '-W', '2', '-s', '8972', '-I', interface, f'192.168.{subnet}.{peer}')
-            return f'192.168.{subnet}.{peer}, 9000-byte DF ping'
+            run('ping', '-M', 'do', '-c', '1', '-W', '2', '-s', '8972', '-I', interface, peer_ip)
+            return f'{peer_ip}, 9000-byte DF ping'
         check(interface, link)
     check('RoCEv2 GID', lambda: gid_index(env['IB_HCA_NAME'], env.get('NCCL_IB_GID_INDEX', '')))
     if not args.network_only:

@@ -31,5 +31,5 @@ print(f'Checkpoint ~475 GiB; free={free:.1f} GiB. Existing downloads can resume.
 subprocess.run(['hf', 'download', pin['repository'], '--revision', pin['revision'],
                 '--local-dir', str(destination), '--max-workers', '4'], check=True)
 check_model(destination)
-print('48 shards and Engram headers validated. For vLLM: python3 scripts/prepare-spark-ds41f.py')
+print('48 shards and Engram headers validated. For SGLang: run scripts/prepare-deepseek41-tp4.py --pack with the local role')
 PY

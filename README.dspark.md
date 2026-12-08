@@ -48,10 +48,10 @@ Qwen3.8-Flash-vLLM).
    Example fabric (edit f0 vs f1 and GID for your ring):
 
    ```env
-   WORKER_HOST=10.0.0.2
-   MASTER_ADDR=10.0.0.1
-   VLLM_HOST_IP=10.0.0.1
-   WORKER_VLLM_HOST_IP=10.0.0.2
+   WORKER_HOST='<worker-ip>'
+   MASTER_ADDR='<head-ip>'
+   VLLM_HOST_IP='<head-ip>'
+   WORKER_VLLM_HOST_IP='<worker-ip>'
    NCCL_IB_HCA=rocep1s0f1
    NCCL_SOCKET_IFNAME=enp1s0f1np1
    DSPARK_VLLM_IMAGE=ghcr.io/anemll/dspark-vllm-gx10:0.1.1
@@ -211,7 +211,7 @@ down only `dspark-nfs`, not Qwen's share.
 
 ```env
 DSPARK_WORKER_HF_NFS=1
-# NFS_SERVER_IP=10.0.22.1   # optional; default is IPv4 on NCCL_SOCKET_IFNAME
+# NFS_SERVER_IP='<head-nfs-ip>'   # optional; default is IPv4 on NCCL_SOCKET_IFNAME
 ```
 
 If official Vision-Exp is already cached, overlay the 26 edited shards
@@ -510,21 +510,21 @@ Full details, fabric notes and the reasoning: [docs/TP3.md](docs/TP3.md).
 
 **Before the first boot** (the launcher checks these, but does not do them):
 
-- passwordless SSH from the head to spark3;
-- the pinned `DSPARK_VLLM_IMAGE` already pulled on spark3 (≈ 19 GB; the
+- passwordless SSH from the head to the third node;
+- the pinned `DSPARK_VLLM_IMAGE` already pulled on the third node (≈ 19 GB; the
   launcher exits with the exact `docker pull` command otherwise);
-- a ConnectX link head ↔ spark3 on its own `/24` (e.g. `10.0.23.1` ↔ `10.0.23.3`)
+- a ConnectX link head ↔ the third node on its own `/24`
   plus a LAN interface all three nodes share for the bootstrap (default `enP7s7`).
 
-Spark3 needs no local checkpoint: it mounts the head's HF cache over NFS, and
+The third node needs no local checkpoint: it mounts the head's HF cache over NFS, and
 the launcher creates its directory and syncs compose, env and `patches/`.
 
 ```bash
 # .env.dspark — in addition to the 2-node settings
-WORKER2_HOST=10.0.0.3
-WORKER2_VLLM_HOST_IP=10.0.0.3
-WORKER2_NFS_SERVER_IP=10.0.23.1        # head IP on the spark1<->spark3 link
-WORKER2_NCCL_IB_HCA=rocep1s0f1         # spark3's port facing the head
+WORKER2_HOST='<worker2-ip>'
+WORKER2_VLLM_HOST_IP='<worker2-ip>'
+WORKER2_NFS_SERVER_IP='<head-nfs-ip-on-worker2-link>'        # head IP on the head-to-worker2 link
+WORKER2_NCCL_IB_HCA=rocep1s0f1         # the third node's port facing the head
 WORKER2_NCCL_SOCKET_IFNAME=enp1s0f1np1
 WORKER2_TP_SOCKET_IFNAME=enp1s0f1np1
 WORKER2_GLOO_SOCKET_IFNAME=enp1s0f1np1
@@ -535,7 +535,7 @@ scripts/validate_tp3.sh 127.0.0.1:8888 # proves the shard, not just HTTP
 ./stop-deepseek-v4-flash-dspark.sh     # tears down all three ranks
 ```
 
-The first boot compiles for several minutes (empty JIT cache on spark3, new
+The first boot compiles for several minutes (empty JIT cache on the third node, new
 shard shapes everywhere); wait for the health check rather than restarting.
 Boot log must show `DSv4 TP pad: heads 64 -> 72 for TP=3` on every rank.
 

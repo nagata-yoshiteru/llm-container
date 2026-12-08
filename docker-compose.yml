@@ -1,4 +1,4 @@
-# DeepSeek V4.1-1017 UNCENSORED native FP8/FP4, SGLang TP=3, 3-node RoCE ring.
+# DeepSeek V4.1-1017 UNCENSORED native FP8/FP4, SGLang TP=4, 4-node RoCE ring.
 # Same .env on all nodes. Prepare sources/model/Engram before compose up.
 x-env: &env
   MODEL_REPO: ${MODEL_REPO}
@@ -8,12 +8,13 @@ x-env: &env
   SERVED_MODEL_NAME: ${SERVED_MODEL_NAME}
   SERVER_PORT: ${HOST_PORT:-8910}
   STATE_PATH: /state
-  NNODES: ${NNODES:-3}
-  TP_SIZE: ${TP_SIZE:-3}
-  EP_SIZE: ${EP_SIZE:-1}
+  NNODES: ${NNODES:-4}
+  TP_SIZE: ${TP_SIZE:-4}
+  EP_SIZE: ${EP_SIZE:-2}
   HEAD_NODE_IP: ${HEAD_NODE_IP}
   WORKER1_NODE_IP: ${WORKER1_NODE_IP}
   WORKER2_NODE_IP: ${WORKER2_NODE_IP}
+  WORKER3_NODE_IP: ${WORKER3_NODE_IP}
   DIST_INIT_ADDR: ${HEAD_NODE_IP}:${DIST_PORT:-20000}
   # All checkpoint access is local and read-only. Never download the base model on boot.
   SKIP_PREPARE: "1"
@@ -29,10 +30,13 @@ x-env: &env
   DSV41_CACHE_GIB: ${DSV41_CACHE_GIB:-0}
   DSV41_RESIDENT_SCALES: ${DSV41_RESIDENT_SCALES:-0}
   DSV41_IO_THREADS: ${DSV41_IO_THREADS:-96}
-  DSV41_TP_PAD: ${DSV41_TP_PAD:-1}
-  CONTEXT_LENGTH: ${CONTEXT_LENGTH:-32768}
-  MAX_TOTAL_TOKENS: ${MAX_TOTAL_TOKENS:-131072}
-  MAX_RUNNING_REQUESTS: ${MAX_RUNNING_REQUESTS:-2}
+  DSV41_TP_PAD: ${DSV41_TP_PAD:-0}
+  DSV41_LAUNCHER: tp4
+  DSV41_SERIAL_WEIGHT_LOAD: "1"
+  SGLANG_ROCE_ALLREDUCE: "0"
+  CONTEXT_LENGTH: ${CONTEXT_LENGTH:-262144}
+  MAX_TOTAL_TOKENS: ${MAX_TOTAL_TOKENS:-524288}
+  MAX_RUNNING_REQUESTS: ${MAX_RUNNING_REQUESTS:-4}
   CHUNKED_PREFILL_SIZE: ${CHUNKED_PREFILL_SIZE:-512}
   MEM_FRACTION_STATIC: ${MEM_FRACTION_STATIC:-0.95}
   SPEC_ALGO: ${SPEC_ALGO:-DSPARK}
@@ -62,7 +66,7 @@ x-env: &env
   NCCL_IB_GID_INDEX: ${NCCL_IB_GID_INDEX:-}
   NCCL_IB_ADDR_FAMILY: AF_INET
   NCCL_IB_ROCE_VERSION_NUM: "2"
-  NCCL_IB_ADDR_RANGE: ${NCCL_IB_ADDR_RANGE:-192.168.0.0/21}
+  NCCL_IB_ADDR_RANGE: ${NCCL_IB_ADDR_RANGE:?Set the RoCE /21 in .env}
   NCCL_NET: IB
   NCCL_IB_DISABLE: "0"
   NCCL_IB_MERGE_NICS: "0"
@@ -72,7 +76,11 @@ x-env: &env
   NCCL_IB_PRESERVE_PCI_DOMAIN: "1"
   NCCL_CROSS_NIC: "1"
   NCCL_ALGO: Ring
-  # Every pair is adjacent in a 3-node ring; no TP4-only launcher is used.
+  # Opposite ranks have no direct cable. Use the switchless patch in our NCCL.
+  NCCL_SWITCHLESS_RING_ONLY: "1"
+  NCCL_SKIP_TREE_CONNECT: "1"
+  NCCL_MIN_NCHANNELS: "4"
+  NCCL_P2P_LEVEL: SYS
   NCCL_P2P_DISABLE: "1"
   NCCL_SHM_DISABLE: "1"
   NCCL_CUMEM_ENABLE: "0"
@@ -87,13 +95,13 @@ x-env: &env
   READY_TIMEOUT_S: "3600"
 
 x-model: &model
-  image: ${SGLANG_IMAGE:-llm-deepseek41-sglang:tp3-1017-v2}
+  image: ${SGLANG_IMAGE:-llm-deepseek41-sglang:tp4-1017-v2}
   pull_policy: build
   build:
-    context: ./.cache/deepseek41-tp3/upstream
+    context: ./.cache/deepseek41-tp4/upstream
     dockerfile: ../../../Dockerfile.deepseek41
     additional_contexts:
-      nccl_source: ./.cache/deepseek41-tp3/nccl
+      nccl_source: ./.cache/deepseek41-tp4/nccl
       local_patches: ./patches/deepseek41
     args:
       MAX_JOBS: ${MAX_JOBS:-4}
@@ -131,8 +139,8 @@ x-model: &model
         create_host_path: false
     - ./scripts/entrypoint.sh:/opt/llm/entrypoint.sh:ro
     - ./scripts/deepseek41_config.py:/opt/llm/deepseek41_config.py:ro
-    - ./.cache/deepseek41-tp3/runtime/cache:/root/.cache
-    - ./.cache/deepseek41-tp3/runtime/state:/state
+    - ./.cache/deepseek41-tp4/runtime/cache:/root/.cache
+    - ./.cache/deepseek41-tp4/runtime/state:/state
     - /sys/class/infiniband:/sys/class/infiniband:ro
 
 services:
@@ -166,5 +174,16 @@ services:
       NODE_RANK: "2"
       HOST_IP: ${WORKER2_NODE_IP}
       VLLM_HOST_IP: ${WORKER2_NODE_IP}
+    healthcheck:
+      disable: true
+  worker3:
+    <<: *model
+    container_name: deepseek41-worker3
+    profiles: [worker3]
+    environment:
+      <<: *env
+      NODE_RANK: "3"
+      HOST_IP: ${WORKER3_NODE_IP}
+      VLLM_HOST_IP: ${WORKER3_NODE_IP}
     healthcheck:
       disable: true

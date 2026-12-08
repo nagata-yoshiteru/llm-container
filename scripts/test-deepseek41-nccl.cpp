@@ -1,7 +1,7 @@
-// Three-rank GPU/NCCL regression probe; no model or framework imports.
+// Four-rank GPU/NCCL regression probe; no model or framework imports.
 // Compile against the patched NCCL and CUDA runtime with g++.
-// Usage: probe <rank:0..2> <id-file>. Start rank 0, copy its 512-byte id-file
-// to ranks 1/2 while rank 0 waits, then start them with the same NCCL settings.
+// Usage: probe <rank:0..3> <id-file>. Start rank 0, copy its 512-byte id-file
+// to ranks 1/2/3 while rank 0 waits, then start them with the same NCCL settings.
 // NCCL_NET_HOST_REGISTER=0/1 selects the original/fixed NET allocation path.
 // Run under a timeout: peers cannot complete if another rank exits early.
 #include <cuda_runtime.h>
@@ -16,8 +16,9 @@
 int main(int argc,char**argv){
   if(argc!=3)return 1;
   constexpr int groups=4;
+  constexpr int ranks=4;
   ncclUniqueId ids[groups];
-  int rank=atoi(argv[1]);if(rank<0||rank>=3)return 5;
+  int rank=atoi(argv[1]);if(rank<0||rank>=ranks)return 5;
   if(rank==0){
     for(auto& id:ids)NCCL(ncclGetUniqueId(&id));
     FILE* f=fopen(argv[2],"wb");if(!f)return 4;
@@ -33,15 +34,15 @@ int main(int argc,char**argv){
   std::vector<float> host(max_count);
   ncclComm_t comms[groups];
   for(int group=0;group<groups;++group){
-    if(group%2){ncclConfig_t config=NCCL_CONFIG_INITIALIZER;config.blocking=1;NCCL(ncclCommInitRankConfig(&comms[group],3,ids[group],rank,&config));}
-    else NCCL(ncclCommInitRank(&comms[group],3,ids[group],rank));
+    if(group%2){ncclConfig_t config=NCCL_CONFIG_INITIALIZER;config.blocking=1;NCCL(ncclCommInitRankConfig(&comms[group],ranks,ids[group],rank,&config));}
+    else NCCL(ncclCommInitRank(&comms[group],ranks,ids[group],rank));
     for(size_t count: {size_t(1),size_t(1024),max_count}){
       std::fill(host.begin(),host.end(),float(rank+1));
       CUDA(cudaMemcpyAsync(data,host.data(),count*sizeof(float),cudaMemcpyHostToDevice,stream));
       NCCL(ncclAllReduce(data,data,count,ncclFloat32,ncclSum,comms[group],stream));
       CUDA(cudaMemcpyAsync(host.data(),data,count*sizeof(float),cudaMemcpyDeviceToHost,stream));
       CUDA(cudaStreamSynchronize(stream));
-      for(size_t i=0;i<count;++i)if(host[i]!=6.0f){fprintf(stderr,"WRONG rank=%d group=%d index=%zu got=%f\n",rank,group,i,host[i]);return 7;}
+      for(size_t i=0;i<count;++i)if(host[i]!=ranks*(ranks+1)/2){fprintf(stderr,"WRONG rank=%d group=%d index=%zu got=%f\n",rank,group,i,host[i]);return 7;}
     }
     printf("PASS rank=%d group=%d sizes=1,1024,262144\n",rank,group);fflush(stdout);
   }
