@@ -1,0 +1,25 @@
+{
+  "upstream": {
+    "repository": "jjang-ai/ergo-dealignai-dgx-spark",
+    "revision": "8235b98769f8cf3a892c3984725c26264320db4c",
+    "sha256": "97c7974e88dbe1e049aa164991cf839f5f3fdac9d1d43c540f017fc654f21b9a",
+    "binaries": {
+      "bin/ergo_pack": "be3e28ef9f404d1e2add506ce2323369832286d11656d1a64855ed23744bf477",
+      "bin/ergo_rank": "52444d7a5170055b4b19a3a67039f78efdfb760a335d41abf27d056008d2468b",
+      "bin/ergofront": "3388fbf51397e6602fa589e2c682cb81e938734a1cb8a15b1cc80bb244ad7313"
+    },
+    "license_sha256": "de210326769d6684ca1fd41d7c96883c205f0e1095b2e11f5e7d21157622bb89"
+  },
+  "model": {
+    "repository": "dealignai/Ergo-UNCENSORED-JANGHT3.0",
+    "revision": "617f998eb038db14a5f8efab34a039b665188a2d",
+    "num_shards": 135,
+    "config_sha256": "09fec02a05c7545bf24b9f210c38a3a4c44070d97c19f78a3218960ea2d91474",
+    "index_sha256": "42d8f939e84957cd160f3e651c483637938ce7da5652c9443c94fa596b2a5cd4",
+    "tokenizer_sha256": "c93b11a3d64e1cd925d2264178fce1741f31bf44d20ee1f2259ea2bdd01f8282",
+    "tokenizer_size": 33604895,
+    "dspark_config_sha256": "38942926d974e23d70d97892c3dfe293933fd0e74dbf83cade0ac8252110c5c7",
+    "dspark_model_sha256": "810d1b73e35a941ed39f85b8531ece1ba4e3dc279b6c1328a52e760e87efae84",
+    "dspark_model_size": 6476228114
+  }
+}

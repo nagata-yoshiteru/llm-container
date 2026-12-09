@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""CPU checks and daemon-free Compose expansion; no Docker build/run or sudo."""
+import hashlib
+import json
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.dont_write_bytecode = True
+from ergo_config import (
+    HOST_OCTET,
+    LOCK,
+    ROLES,
+    ROOT,
+    check_model,
+    check_packed,
+    check_settings,
+    expected_provenance,
+    gid_index,
+    header,
+    read_env,
+    render_fleet_conf,
+    ring_links,
+)
+
+
+class Configuration(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.env = read_env()
+        cls.composes = {}
+        for role in ROLES:
+            # `config` only parses local files; does not connect to a Docker daemon.
+            cls.composes[role] = json.loads(subprocess.check_output(
+                ['docker', 'compose', '--profile', role, 'config', '--format', 'json'],
+                cwd=ROOT,
+                text=True,
+            ))
+
+    def test_profiles_and_runtime_contract(self):
+        for rank, role in enumerate(ROLES):
+            services = self.composes[role]['services']
+            self.assertEqual(set(services), {role})
+            service = services[role]
+            env = service['environment']
+            check_settings(env)
+            self.assertEqual(env['NODE_RANK'], str(rank))
+            self.assertEqual(env['HOST_IP'], self.env[f'{role.upper()}_NODE_IP'])
+            self.assertEqual(env['MODEL_PATH'], self.env['MODEL_CONTAINER_PATH'])
+            self.assertEqual(env['PACKED_DIR'], '/packed')
+            self.assertEqual(env['STATE_PATH'], '/state')
+            self.assertEqual(service['network_mode'], 'host')
+            self.assertEqual(service['ipc'], 'host')
+            self.assertEqual(service['pull_policy'], 'build')
+            self.assertEqual(service['entrypoint'], ['bash', '/opt/llm/entrypoint.sh'])
+            mounts = {m['target']: m for m in service['volumes']}
+            for target in (env['MODEL_PATH'], '/packed'):
+                self.assertTrue(mounts[target]['read_only'])
+                self.assertFalse(mounts[target]['bind']['create_host_path'])
+            if rank:
+                self.assertTrue(service['healthcheck']['disable'])
+            else:
+                self.assertNotIn('healthcheck', service)  # inherits image healthcheck
+            build = service['build']
+            self.assertEqual((Path(build['context']) / build['dockerfile']).resolve(), ROOT / 'Dockerfile.ergo')
+            for path in build['additional_contexts'].values():
+                self.assertTrue(Path(path).is_dir())
+
+    def test_ring_links_and_fleet_conf_match_cables_at_both_ends(self):
+        edges = {}
+        for rank in range(4):
+            links = ring_links(rank)
+            previous, following = (rank - 1) % 4, (rank + 1) % 4
+            self.assertEqual([peer for _, peer in links], [following, following, previous, previous])
+            for subnet, peer in links:
+                edges.setdefault(subnet, []).append((rank, peer))
+        self.assertEqual(set(edges), set(range(8)))
+        for ends in edges.values():
+            self.assertEqual(len(ends), 2)
+            self.assertEqual(ends[0], ends[1][::-1])
+
+        conf_text = render_fleet_conf(self.env, gid='3')
+        conf = {}
+        for line in conf_text.splitlines():
+            line = line.strip()
+            if line and not line.startswith('#'):
+                k, v = line.split('=', 1)
+                conf[k] = v
+        self.assertEqual(conf['GID_INDEX'], '3')
+        self.assertEqual(conf['NEXT_DEV0'], 'rocep1s0f0')
+        self.assertEqual(conf['NEXT_DEV1'], 'roceP2p1s0f0')
+        self.assertEqual(conf['PREV_DEV0'], 'rocep1s0f1')
+        self.assertEqual(conf['PREV_DEV1'], 'roceP2p1s0f1')
+        # Verify each rank r's NEXT_IP{0,1} shares a /24 subnet with rank (r+1)%4's PREV_IP{0,1}.
+        for r in range(4):
+            nxt = (r + 1) % 4
+            for d in (0, 1):
+                src = conf[f'RANK{r}_NEXT_IP{d}']
+                dst = conf[f'RANK{nxt}_PREV_IP{d}']
+                self.assertEqual(src.rsplit('.', 1)[0], dst.rsplit('.', 1)[0])
+                self.assertEqual(int(src.rsplit('.', 1)[1]), HOST_OCTET[r])
+                self.assertEqual(int(dst.rsplit('.', 1)[1]), HOST_OCTET[nxt])
+
+    def test_reject_invalid_settings(self):
+        check_settings(self.env)
+        for key, value in [
+            ('NNODES', '3'),
+            ('WORKER3_NODE_IP', self.env['HEAD_NODE_IP']),
+            ('MODEL_REVISION', 'main'),
+            ('ROCE_ADDR_RANGE', '192.0.2.0/24'),
+            ('KV_PAGES', '32768'),
+            ('PREFILL_CHUNK', '500'),
+            ('MAX_CONC', '8'),
+            ('USE_DSPARK', 'maybe'),
+            ('IPC_PORT', self.env['HOST_PORT']),
+        ]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                check_settings(dict(self.env, **{key: value}))
+
+    def test_dockerfile_pins_and_upstream_binaries(self):
+        upstream = ROOT / '.cache/ergo-tp4/upstream'
+        dockerfile = (ROOT / 'Dockerfile.ergo').read_text()
+        self.assertIn('@sha256:', dockerfile)
+        for rel_path, expected in LOCK['upstream']['binaries'].items():
+            path = upstream / rel_path
+            self.assertTrue(path.is_file(), rel_path)
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), expected)
+
+    def test_public_docs_have_no_concrete_ips_or_site_hostnames(self):
+        ip_re = re.compile(r'\b(?:\d{1,3}\.){3}\d{1,3}\b')
+        host_re = re.compile(r'\bspark-[0-9a-f]{4}\b', re.IGNORECASE)
+        for name in ('.env.example', 'README.md'):
+            text = (ROOT / name).read_text()
+            self.assertIsNone(ip_re.search(text), f'Unexpected IPv4 in {name}')
+            self.assertIsNone(host_re.search(text), f'Unexpected site hostname in {name}')
+
+    def test_reject_truncated_safetensors_and_foreign_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            t = root / 'tiny.safetensors'
+            meta = json.dumps({'a': {'dtype': 'U8', 'shape': [4], 'data_offsets': [0, 4]}}).encode()
+            data = struct.pack('<Q', len(meta)) + meta + b'abcd'
+            t.write_bytes(data)
+            self.assertIn('a', header(t))
+            t.write_bytes(data[:-1])
+            with self.assertRaises(ValueError):
+                header(t)
+            (root / 'config.json').write_text('{}')
+            with self.assertRaises(ValueError):
+                check_model(root)
+
+    def test_packed_rank_and_provenance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'rank2.e3w').write_bytes(b'ERGO_TEST_SHARD')
+            receipt = root / 'provenance-r2.json'
+            receipt.write_text(json.dumps(expected_provenance(use_dspark=True)))
+            check_packed(root, 2, use_dspark=True)
+            with self.assertRaises(FileNotFoundError):
+                check_packed(root, 0, use_dspark=True)
+            with self.assertRaises(ValueError):
+                check_packed(root, 2, use_dspark=False)
+            receipt.write_text('{}')
+            with self.assertRaises(ValueError):
+                check_packed(root, 2, use_dspark=True)
+
+    def test_gid_discovery_and_bad_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for hca in ('roce0', 'roce1'):
+                port = root / hca / 'ports/1'
+                for sub in ('gids', 'gid_attrs/types'):
+                    (port / sub).mkdir(parents=True)
+                (port / 'state').write_text('4: ACTIVE\n')
+                for idx, gid, kind in [
+                    ('0', 'fe80::1', 'RoCE v2'),
+                    ('3', '::ffff:192.0.2.1', 'RoCE v1'),
+                    ('5', '::ffff:192.0.2.1', 'RoCE v2'),
+                ]:
+                    (port / 'gids' / idx).write_text(gid)
+                    (port / 'gid_attrs/types' / idx).write_text(kind)
+            self.assertEqual(gid_index('=roce0,roce1', sysfs=root), '5')
+            with self.assertRaises(ValueError):
+                gid_index('roce0,roce1', '3', sysfs=root)
+            (root / 'roce1/ports/1/state').write_text('2: INIT')
+            with self.assertRaises(ValueError):
+                gid_index('roce0,roce1', sysfs=root)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

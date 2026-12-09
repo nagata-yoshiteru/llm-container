@@ -1,0 +1,37 @@
+# Pinned Ergo-UNCENSORED-JANGHT3.0 4x DGX Spark runtime image.
+# Upstream binaries are staged & checksum-verified by scripts/prepare-ergo-tp4.py.
+# Base image pinned by multi-arch digest (Ubuntu 24.04 + CUDA 13.0 runtime, arm64).
+FROM nvidia/cuda:13.0.3-runtime-ubuntu24.04@sha256:76f46f3e649824ebd3685d3d86c42b0ea62af04f59242f419f56cd5804a72efb
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      ibverbs-providers \
+      libibverbs1 \
+      libnl-3-200 \
+      libnl-route-3-200 \
+      python3-minimal \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/ergo
+COPY bin/ergo_pack /opt/ergo/bin/ergo_pack
+COPY bin/ergo_rank /opt/ergo/bin/ergo_rank
+COPY bin/ergofront /opt/ergo/bin/ergofront
+COPY LICENSE /opt/ergo/LICENSE
+COPY --from=local_patches source-lock.json /opt/llm/source-lock.json
+
+RUN chmod 0755 /opt/ergo/bin/ergo_pack /opt/ergo/bin/ergo_rank /opt/ergo/bin/ergofront \
+ && test -e /usr/local/cuda-13.0/targets/sbsa-linux/lib/libcudart.so.13 \
+ && test -e /usr/local/cuda-13.0/targets/sbsa-linux/lib/libcublasLt.so.13 \
+ && ! ldd /opt/ergo/bin/ergo_pack | grep -q 'not found' \
+ && ! ldd /opt/ergo/bin/ergofront | grep -q 'not found' \
+ && ! (ldd /opt/ergo/bin/ergo_rank | grep 'not found' | grep -vq 'libcuda\.so\.1')
+
+ENV PATH=/opt/ergo/bin:${PATH} \
+    STATE_PATH=/state
+
+EXPOSE 8910
+HEALTHCHECK --interval=30s --timeout=10s --start-period=10m --retries=3 \
+    CMD ["sh", "-c", "curl -fsS http://127.0.0.1:${HOST_PORT:-8910}/health >/dev/null"]
+ENTRYPOINT ["bash", "/opt/llm/entrypoint.sh"]

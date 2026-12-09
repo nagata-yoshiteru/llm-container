@@ -1,14 +1,116 @@
 #!/usr/bin/env bash
-# Validate before importing SGLang's sitecustomize or allocating GPU memory.
+# Validate settings, packed shard, and RoCEv2 GID, generate fleet.conf, then launch Ergo runtime.
 set -euo pipefail
-NCCL_IB_GID_INDEX=$(python3 -S /opt/llm/deepseek41_config.py)
-export NCCL_IB_GID_INDEX
-echo "DeepSeek V4.1-1017: rank=${NODE_RANK}/${NNODES}, NVMe Engram, RoCEv2 GID=${NCCL_IB_GID_INDEX}"
-# boot.py pipes engine stdout. NCCL's C stdout buffer can be lost when SGLang
-# kills the scheduler after a failure. NCCL_DEBUG_FILE uses line buffering.
-# Keep each launch separate: container PIDs can repeat after recreation.
-nccl_log_dir="${STATE_PATH:-/state}/nccl"
-mkdir -p -m 755 "$nccl_log_dir"
-export NCCL_DEBUG_FILE="${NCCL_DEBUG_FILE:-${nccl_log_dir}/rank${NODE_RANK}-$(date -u +%Y%m%dT%H%M%S%N)-%h-%p.log}"
-echo "NCCL diagnostics: ${NCCL_DEBUG_FILE} (host: .cache/deepseek41-tp4/runtime/state/nccl/)"
-exec python3 -u /opt/dsv41/boot.py run
+
+STATE_PATH="${STATE_PATH:-/state}"
+PACKED_DIR="${PACKED_DIR:-/packed}"
+IPC_PORT="${IPC_PORT:-18700}"
+HOST_PORT="${HOST_PORT:-8910}"
+KV_PAGES="${KV_PAGES:-16384}"
+PREFILL_CHUNK="${PREFILL_CHUNK:-8192}"
+MAX_CONC="${MAX_CONC:-4}"
+USE_DSPARK="${USE_DSPARK:-1}"
+FLEET_CONF="${STATE_PATH}/fleet.conf"
+
+mkdir -p -m 755 "${STATE_PATH}/logs" "${STATE_PATH}/run" "${STATE_PATH}/spill"
+
+ROCE_GID_INDEX="$(python3 -S /opt/llm/ergo_config.py --write-fleet "${FLEET_CONF}")"
+echo "Ergo-UNCENSORED-JANGHT3.0: rank=${NODE_RANK}/${NNODES}, RoCEv2 GID=${ROCE_GID_INDEX}, kv_pages=${KV_PAGES}, dspark=${USE_DSPARK}"
+
+RANK_ARGS=(
+  --weights "${PACKED_DIR}/rank${NODE_RANK}.e3w"
+  --fleet "${FLEET_CONF}"
+  --rank "${NODE_RANK}"
+  --mode serve
+  --port "${IPC_PORT}"
+  --prefill-chunk "${PREFILL_CHUNK}"
+  --kv-pages "${KV_PAGES}"
+)
+if [[ "${USE_DSPARK}" == "0" ]]; then
+  RANK_ARGS+=(--no-dspark)
+fi
+
+if [[ "${NODE_RANK}" != "0" ]]; then
+  exec /opt/ergo/bin/ergo_rank "${RANK_ARGS[@]}"
+fi
+
+RANK_PID=""
+FRONT_PID=""
+cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM
+  [[ -n "${FRONT_PID}" ]] && kill -TERM "${FRONT_PID}" 2>/dev/null || true
+  [[ -n "${RANK_PID}" ]] && kill -TERM "${RANK_PID}" 2>/dev/null || true
+  [[ -n "${FRONT_PID}" ]] && wait "${FRONT_PID}" 2>/dev/null || true
+  [[ -n "${RANK_PID}" ]] && wait "${RANK_PID}" 2>/dev/null || true
+  exit "${rc}"
+}
+trap cleanup INT TERM
+
+/opt/ergo/bin/ergo_rank "${RANK_ARGS[@]}" &
+RANK_PID=$!
+
+echo "Waiting for rank0 IPC server on 127.0.0.1:${IPC_PORT} ..."
+python3 -S - "${IPC_PORT}" "${RANK_PID}" <<'PY'
+import os
+from pathlib import Path
+import sys
+import time
+
+port_hex = f'{int(sys.argv[1]):04X}'
+pid = int(sys.argv[2])
+
+
+def listening():
+    for table in ('/proc/net/tcp', '/proc/net/tcp6'):
+        path = Path(table)
+        if not path.exists():
+            continue
+        for line in path.read_text().splitlines()[1:]:
+            fields = line.split()
+            if len(fields) >= 4 and fields[3] == '0A' and fields[1].endswith(':' + port_hex):
+                return True
+    return False
+
+
+while True:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        sys.exit(1)
+    if listening():
+        sys.exit(0)
+    time.sleep(0.5)
+PY
+
+FRONT_ARGS=(
+  --tokenizer "${MODEL_PATH}/tokenizer.json"
+  --engine "127.0.0.1:${IPC_PORT}"
+  --bind "0.0.0.0:${HOST_PORT}"
+  --model-name "${SERVED_MODEL_NAME}"
+  --max-conc "${MAX_CONC}"
+)
+if [[ -n "${ERGO_API_KEY:-}" ]]; then
+  FRONT_ARGS+=(--api-key "${ERGO_API_KEY}")
+fi
+if [[ "${USE_DSPARK}" == "0" ]]; then
+  FRONT_ARGS+=(--no-dspark)
+fi
+
+echo "Starting ergofront on 0.0.0.0:${HOST_PORT} (model=${SERVED_MODEL_NAME}, max_conc=${MAX_CONC})"
+/opt/ergo/bin/ergofront "${FRONT_ARGS[@]}" &
+FRONT_PID=$!
+
+set +e
+wait -n "${RANK_PID}" "${FRONT_PID}"
+EXIT_CODE=$?
+set -e
+cleanup_exit() {
+  [[ -n "${FRONT_PID}" ]] && kill -TERM "${FRONT_PID}" 2>/dev/null || true
+  [[ -n "${RANK_PID}" ]] && kill -TERM "${RANK_PID}" 2>/dev/null || true
+  wait "${FRONT_PID}" 2>/dev/null || true
+  wait "${RANK_PID}" 2>/dev/null || true
+}
+trap - INT TERM
+cleanup_exit
+exit "${EXIT_CODE}"

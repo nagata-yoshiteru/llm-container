@@ -1,63 +1,59 @@
-# DeepSeek V4.1 Flash 1017 / SGLang on 4 DGX Sparks
+# Ergo-UNCENSORED-JANGHT3.0 on 4 DGX Sparks
 
-4台のDGX Sparkを直結リングで構成し、SGLangで `deepseek-v4.1-flash-1017-uncensored` を配信する。APIはheadのポート `8910` の `/v1`。コンテキスト長262,144、KVプール524,288トークン、最大4リクエスト、DSparkブロックサイズ3を使用する。
+4台のDGX Sparkを直結リングで構成し、[`jjang-ai/ergo-dealignai-dgx-spark`](https://github.com/jjang-ai/ergo-dealignai-dgx-spark) のネイティブランタイム（`ergo_rank` / `ergofront`）をDocker Composeで動かして `ergo-uncensored-janght3` を配信する。APIはheadのポート `8910` でOpenAI Chat Completions (`/v1/chat/completions`)、OpenAI Responses (`/v1/responses`)、Anthropic Messages (`/v1/messages`) を提供する。既定構成はKVプール16,384ページ（1,048,576トークン / 1Mコンテキスト）、prefix cache有効、同梱DSpark投機デコード有効、最大同時実行4。
 
 ## 配線
 
-| rank | Compose profile | f0 の相手 | f1 の相手 |
+既存の4台直結リング配線をそのまま使用する（再配線不要）。
+
+| rank | Compose profile | f0 (`NEXT_DEV0/1`) の相手 | f1 (`PREV_DEV0/1`) の相手 |
 | ---: | --- | --- | --- |
 | 0 | head | worker1 f1 | worker3 f0 |
 | 1 | worker1 | worker2 f1 | head f0 |
 | 2 | worker2 | worker3 f1 | worker1 f0 |
 | 3 | worker3 | head f1 | worker2 f0 |
 
-光ポートはMTU 9000を使う。`.env` の `NCCL_IB_ADDR_RANGE` にRoCE用の /21 を指定し、先頭から8個の /24 に分割する。各rankのf0には、rank順に4・2・6・0番目（0起算）の /24 とその次の /24 を割り当てる。対向のf1も同じ2つのサブネットを使う。ホスト部はrank順に1・3・2・4。
+光ポートはMTU 9000を使う。`.env` の `ROCE_ADDR_RANGE` にRoCE用の /21 を指定し、先頭から8個の /24 に分割する。各rankのf0には、rank順に4・2・6・0番目（0起算）の /24 とその次の /24 を割り当てる。対向のf1も同じ2つのサブネットを使う。ホスト部はrank順に1・3・2・4。コンテナ起動時に `scripts/ergo_config.py` が `.env` と `/sys/class/infiniband` のRoCEv2 GIDから `/state/fleet.conf` を動的生成する。
 
-## モデルとEngramの準備
+## モデルとパック済み重みの準備
 
-全台で同じ4台用コードと `.env` を使う。稼働中のホストを切り替えるときは、先に旧ブランチの `.env` を退避する。新規セットアップでは `.env.example` を `.env` にコピーする。各ロールの `*_NODE_IP` に管理インターフェースのIPv4を記入し、vLLMを使う場合は `*_NODE_HOST` に各台の `hostname` と一致するSSH名を記入する。
+全台で同じ4台用コードと `.env` を使う。稼働中の旧モデルから切り替えるときは、先に旧ブランチの `.env` を `.env.<old>.bak` へ退避する。新規セットアップでは `.env.example` を `.env` にコピーし、各ロールの `*_NODE_IP`（管理LAN `enP7s7` のIPv4）、`*_NODE_HOST`（各ノードの `hostname`）、`ROCE_ADDR_RANGE`（RoCE用 /21）を記入する。
 
-- 元のチェックポイントは3台と共通。固定revision `c19ca5ca4eaeb79d29fdf08aea8327da95b1116a` の48 shardと設定・tokenizer等を含むディレクトリ一式（約475 GiB）を各台の `MODEL_PATH` に置く。管理LANからのコピーと `./scripts/fetch-model.sh` による取得の両方に対応する。
-- Engramは各台で自分のrankの2ファイルを生成する（合計約47 GiB/台）。TP4は行の分割位置が変わるため、既存3台も新しい `ENGRAM_PATH` に生成する。旧TP3のpackは切り戻し用に保管する。
-- SGLangの固定ベースイメージはFlashInfer MXFP4を使用する。TP=4、EP=2では各rankのexpert幅が1,152になり、128の倍数というカーネル要件を満たす。NCCLには同梱のswitchlessパッチを適用し、対角の2台への直接接続を要求するTree/PATを無効にする。
+- 元のチェックポイントは固定revision `617f998eb038db14a5f8efab34a039b665188a2d` の135 shard・`tokenizer.json`・同梱 `dspark/` 一式（約391 GiB）を各台の `MODEL_PATH` に置く。`./scripts/fetch-model.sh` による取得、または1台で取得したディレクトリを管理LAN（10GbE RJ45）経由で他3台へ同期する運用に対応する。
+- パック済み重み（`rank<r>.e3w`、約97.8 GiB/台）は各台で自分のロール分を `PACKED_PATH` に生成する。生成時に `provenance-r<r>.json` が書かれ、起動時にチェックポイントと設定の一致を検証する。
+- 上流ランタイムバイナリは `patches/ergo/source-lock.json` でrevisionとSHA-256を固定し、`python3 scripts/prepare-ergo-tp4.py` で `.cache/ergo-tp4/upstream` へ展開・検証する。`Dockerfile.ergo` はCUDA 13.0ランタイムベースイメージ（digest固定）にこれらと `libibverbs` を組み込む。
 
-各台で表のロールを指定する。pack用PythonにはNumPyが必要。以下は新機体の例。
+各台で自分のロール（`head` / `worker1` / `worker2` / `worker3`）を指定して準備する。
 
 ```bash
-role=worker3
-python3 scripts/prepare-deepseek41-tp4.py
-python3 scripts/prepare-deepseek41-tp4.py --pack "$role"
+role=head
+python3 scripts/prepare-ergo-tp4.py
+python3 scripts/prepare-ergo-tp4.py --pack "$role"
 docker compose --profile "$role" config --quiet
-docker compose --profile "$role" build "$role"
+sudo docker compose --profile "$role" build "$role"
 ```
 
-## 配線後の確認と起動
+## 確認と起動
 
-4辺のIPとMTUを設定したら、各台で対応するロールの検査を実行する。`--network-only` は管理LANと両隣の4経路を確認し、MTU 9000のDF pingとIPv4 RoCEv2 GIDを検査する。通常の検査は重み、ローカルEngram、空きメモリも確認する。
+各台で対応するロールの検査を実行する。`--network-only` は設定・管理LAN・両隣の4経路（MTU 9000のDF ping）とIPv4 RoCEv2 GIDを確認する。通常の検査は135 shard、ローカルの `rank<r>.e3w`、空きメモリ（起動前に110 GiB以上）も確認する。
 
 ```bash
 ./scripts/preflight.sh --role "$role" --network-only
 ./scripts/preflight.sh --role "$role"
 ```
 
-全台の検査が通ったら、4ホストそれぞれで `docker compose --profile "$role" up -d "$role"` を実行する。rankは他のrankを待ち合わせるため、全台の起動を指示してからheadの準備完了を待つ。headでAPIと短い生成を確認する。
+旧モデルのコンテナを全台で停止して空きメモリを確保した後、4ホストそれぞれで `sudo docker compose --profile "$role" up -d "$role"` を実行する。各rankはリング接続で他のrankを待ち合わせるため、全台の起動を指示してからheadの `/health` が応答するのを待つ。headでAPIと短い生成を確認する。
 
 ```bash
+curl -fsS http://localhost:8910/health
 curl -fsS http://localhost:8910/v1/models
 curl -fsS http://localhost:8910/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"deepseek-v4.1-flash-1017-uncensored","messages":[{"role":"user","content":"19+23? Reply with the number."}],"max_tokens":32,"chat_template_kwargs":{"thinking":false}}'
+  -d '{"model":"ergo-uncensored-janght3","messages":[{"role":"user","content":"19+23? Reply with the number."}],"max_tokens":32,"enable_thinking":false}'
 ```
 
-切り戻し時はTP4を4台とも停止し、元の3辺の配線・RoCEアドレス、3台ブランチ、退避した各台の `.env` を復元する。旧Engramと旧イメージを指定した3台のComposeで起動する。
+Anthropic Messages API (`/v1/messages`) と OpenAI Responses API (`/v1/responses`) も同じポート `8910` で利用できる。`ERGO_API_KEY` を設定した場合は `Authorization: Bearer <key>` または `x-api-key: <key>` を付与する。
 
-## vLLM用プロファイル
+## 切り戻し
 
-vLLMを選ぶ場合は、同じrank配置と重みを使う。ローカルファイルの準備は `python3 scripts/prepare-spark-ds41f.py --stage-only`。配線と転送が済んだら各台でオプションを外して再実行し、モデルと実際のGIDを検査する。プロファイルは `.cache/spark-ds41f-1120/config/` に生成される。
-
-| プロファイル | ページサイズ | 設定 |
-| --- | --- | --- |
-| `llm-tp4-4k-1m-x2.local.json` | 4 KiB | 1M×2、2.20 GiB KV/rank。この4台での実行検証は切り替え後 |
-| `llm-tp4-1m.local.json` | 64 KiB + Memory Saver | 上流のTP4 ring sizing、1M、最大32シーケンス |
-
-両方とも固定版 `spark-ds41f-1120` の `oneshot-ring4` を使用する。静的な `doctor` には、サイトで除外したGLP関連の2項目とAPI起動引数の差分が表示される。
+前モデル（DeepSeek V4.1 Flash TP=4）へ戻す場合は、4台とも `sudo docker compose --profile "$role" down` でErgoコンテナを停止し、旧ブランチへ切り替えて退避しておいた `.env` を復元し、旧ブランチのComposeで再起動する（配線とRoCEアドレスは共通のため変更不要）。
