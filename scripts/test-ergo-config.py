@@ -125,6 +125,8 @@ class Configuration(unittest.TestCase):
         upstream = ROOT / '.cache/ergo-tp4/upstream'
         dockerfile = (ROOT / 'Dockerfile.ergo').read_text()
         self.assertIn('@sha256:', dockerfile)
+        self.assertNotIn('python3-minimal', dockerfile)
+        self.assertIn("python3 -S -c 'import argparse, hashlib, ipaddress, json, struct'", dockerfile)
         for rel_path, expected in LOCK['upstream']['binaries'].items():
             path = upstream / rel_path
             self.assertTrue(path.is_file(), rel_path)

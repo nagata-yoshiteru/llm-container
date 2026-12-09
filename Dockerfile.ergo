@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libibverbs1 \
       libnl-3-200 \
       libnl-route-3-200 \
-      python3-minimal \
+      python3 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/ergo
@@ -22,6 +22,7 @@ COPY LICENSE /opt/ergo/LICENSE
 COPY --from=local_patches source-lock.json /opt/llm/source-lock.json
 
 RUN chmod 0755 /opt/ergo/bin/ergo_pack /opt/ergo/bin/ergo_rank /opt/ergo/bin/ergofront \
+ && python3 -S -c 'import argparse, hashlib, ipaddress, json, struct' \
  && test -e /usr/local/cuda-13.0/targets/sbsa-linux/lib/libcudart.so.13 \
  && test -e /usr/local/cuda-13.0/targets/sbsa-linux/lib/libcublasLt.so.13 \
  && ! ldd /opt/ergo/bin/ergo_pack | grep -q 'not found' \
