@@ -52,7 +52,7 @@ curl -fsS http://localhost:8910/v1/chat/completions \
   -d '{"model":"ergo-uncensored-janght3","messages":[{"role":"user","content":"19+23? Reply with the number."}],"max_tokens":32,"enable_thinking":false}'
 ```
 
-Anthropic Messages API (`/v1/messages`) と OpenAI Responses API (`/v1/responses`) も同じポート `8910` で利用できる。`ERGO_API_KEY` を設定した場合は `Authorization: Bearer <key>` または `x-api-key: <key>` を付与する。
+Anthropic Messages API (`/v1/messages`) と OpenAI Responses API (`/v1/responses`) も同じポート `8910` で利用できる。`head` コンテナ内では `ergofront` を `localhost:${ERGOFRONT_PORT:-8911}` で動かし、前段の `scripts/ergo_anthropic_proxy.py` が `/v1/messages` を `/v1/chat/completions` へ変換して、複数 `tool_result` の 1 対 1 `CodeExecutor` 展開、`<system-reminder>` の取り込み、一意な `tool_use.id` 発行、および 0 トークン／途中切断時のエラー返却を行う。`ERGO_API_KEY` を設定した場合は `Authorization: Bearer <key>` または `x-api-key: <key>` を付与する。
 
 ## 切り戻し
 

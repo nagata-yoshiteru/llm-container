@@ -6,6 +6,7 @@ STATE_PATH="${STATE_PATH:-/state}"
 PACKED_DIR="${PACKED_DIR:-/packed}"
 IPC_PORT="${IPC_PORT:-18700}"
 HOST_PORT="${HOST_PORT:-8910}"
+ERGOFRONT_PORT="${ERGOFRONT_PORT:-8911}"
 KV_PAGES="${KV_PAGES:-16384}"
 PREFILL_CHUNK="${PREFILL_CHUNK:-8192}"
 MAX_CONC="${MAX_CONC:-4}"
@@ -34,24 +35,10 @@ if [[ "${NODE_RANK}" != "0" ]]; then
   exec /opt/ergo/bin/ergo_rank "${RANK_ARGS[@]}"
 fi
 
-RANK_PID=""
-FRONT_PID=""
-cleanup() {
-  local rc=$?
-  trap - EXIT INT TERM
-  [[ -n "${FRONT_PID}" ]] && kill -TERM "${FRONT_PID}" 2>/dev/null || true
-  [[ -n "${RANK_PID}" ]] && kill -TERM "${RANK_PID}" 2>/dev/null || true
-  [[ -n "${FRONT_PID}" ]] && wait "${FRONT_PID}" 2>/dev/null || true
-  [[ -n "${RANK_PID}" ]] && wait "${RANK_PID}" 2>/dev/null || true
-  exit "${rc}"
-}
-trap cleanup INT TERM
-
-/opt/ergo/bin/ergo_rank "${RANK_ARGS[@]}" &
-RANK_PID=$!
-
-echo "Waiting for rank0 IPC server on 127.0.0.1:${IPC_PORT} ..."
-python3 -S - "${IPC_PORT}" "${RANK_PID}" <<'PY'
+wait_for_port() {
+  local port="$1"
+  local pid="$2"
+  python3 -S - "${port}" "${pid}" <<'PY'
 import os
 from pathlib import Path
 import sys
@@ -82,11 +69,37 @@ while True:
         sys.exit(0)
     time.sleep(0.5)
 PY
+}
+
+RANK_PID=""
+FRONT_PID=""
+PROXY_PID=""
+stop_children() {
+  [[ -n "${PROXY_PID}" ]] && kill -TERM "${PROXY_PID}" 2>/dev/null || true
+  [[ -n "${FRONT_PID}" ]] && kill -TERM "${FRONT_PID}" 2>/dev/null || true
+  [[ -n "${RANK_PID}" ]] && kill -TERM "${RANK_PID}" 2>/dev/null || true
+  [[ -n "${PROXY_PID}" ]] && wait "${PROXY_PID}" 2>/dev/null || true
+  [[ -n "${FRONT_PID}" ]] && wait "${FRONT_PID}" 2>/dev/null || true
+  [[ -n "${RANK_PID}" ]] && wait "${RANK_PID}" 2>/dev/null || true
+}
+cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM
+  stop_children
+  exit "${rc}"
+}
+trap cleanup INT TERM
+
+/opt/ergo/bin/ergo_rank "${RANK_ARGS[@]}" &
+RANK_PID=$!
+
+echo "Waiting for rank0 IPC server on 127.0.0.1:${IPC_PORT} ..."
+wait_for_port "${IPC_PORT}" "${RANK_PID}"
 
 FRONT_ARGS=(
   --tokenizer "${MODEL_PATH}/tokenizer.json"
   --engine "127.0.0.1:${IPC_PORT}"
-  --bind "0.0.0.0:${HOST_PORT}"
+  --bind "127.0.0.1:${ERGOFRONT_PORT}"
   --model-name "${SERVED_MODEL_NAME}"
   --max-conc "${MAX_CONC}"
 )
@@ -97,20 +110,24 @@ if [[ "${USE_DSPARK}" == "0" ]]; then
   FRONT_ARGS+=(--no-dspark)
 fi
 
-echo "Starting ergofront on 0.0.0.0:${HOST_PORT} (model=${SERVED_MODEL_NAME}, max_conc=${MAX_CONC})"
+echo "Starting internal ergofront on 127.0.0.1:${ERGOFRONT_PORT} (model=${SERVED_MODEL_NAME}, max_conc=${MAX_CONC})"
 /opt/ergo/bin/ergofront "${FRONT_ARGS[@]}" &
 FRONT_PID=$!
+wait_for_port "${ERGOFRONT_PORT}" "${FRONT_PID}"
+
+echo "Starting Anthropic Messages proxy on 0.0.0.0:${HOST_PORT} -> 127.0.0.1:${ERGOFRONT_PORT}"
+python3 -u /opt/llm/ergo_anthropic_proxy.py \
+  --bind-host 0.0.0.0 \
+  --bind-port "${HOST_PORT}" \
+  --upstream-host 127.0.0.1 \
+  --upstream-port "${ERGOFRONT_PORT}" \
+  --model-name "${SERVED_MODEL_NAME}" &
+PROXY_PID=$!
 
 set +e
-wait -n "${RANK_PID}" "${FRONT_PID}"
+wait -n "${RANK_PID}" "${FRONT_PID}" "${PROXY_PID}"
 EXIT_CODE=$?
 set -e
-cleanup_exit() {
-  [[ -n "${FRONT_PID}" ]] && kill -TERM "${FRONT_PID}" 2>/dev/null || true
-  [[ -n "${RANK_PID}" ]] && kill -TERM "${RANK_PID}" 2>/dev/null || true
-  wait "${FRONT_PID}" 2>/dev/null || true
-  wait "${RANK_PID}" 2>/dev/null || true
-}
 trap - INT TERM
-cleanup_exit
+stop_children
 exit "${EXIT_CODE}"

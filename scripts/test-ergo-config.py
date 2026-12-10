@@ -11,6 +11,11 @@ import tempfile
 import unittest
 
 sys.dont_write_bytecode = True
+from ergo_anthropic_proxy import (
+    AnthropicSseTranslator,
+    anthropic_to_openai_request,
+    openai_to_anthropic_response,
+)
 from ergo_config import (
     HOST_OCTET,
     LOCK,
@@ -116,6 +121,7 @@ class Configuration(unittest.TestCase):
             ('PREFILL_CHUNK', '500'),
             ('MAX_CONC', '8'),
             ('USE_DSPARK', 'maybe'),
+            ('ERGOFRONT_PORT', self.env['HOST_PORT']),
             ('IPC_PORT', self.env['HOST_PORT']),
         ]:
             with self.subTest(key=key), self.assertRaises(ValueError):
@@ -191,6 +197,91 @@ class Configuration(unittest.TestCase):
             (root / 'roce1/ports/1/state').write_text('2: INIT')
             with self.assertRaises(ValueError):
                 gid_index('roce0,roce1', sysfs=root)
+
+    def test_anthropic_proxy_tool_results_and_reminders(self):
+        oai = anthropic_to_openai_request({
+            'model': 'ergo-uncensored-janght3',
+            'max_tokens': 1024,
+            'stream': True,
+            'thinking': {'type': 'adaptive'},
+            'system': [
+                {'type': 'text', 'text': 'Line A.'},
+                {'type': 'text', 'text': 'Line B.'},
+            ],
+            'tools': [
+                {'name': 'Bash', 'description': 'Run cmd', 'input_schema': {'type': 'object', 'properties': {}}},
+                {'name': 'web_search', 'type': 'web_search_20250305'},
+            ],
+            'messages': [
+                {'role': 'user', 'content': [{'type': 'text', 'text': 'Review PR.'}]},
+                {'role': 'assistant', 'content': [
+                    {'type': 'thinking', 'thinking': 'Plan.'},
+                    {'type': 'tool_use', 'id': 't1', 'name': 'Bash', 'input': {'cmd': 'a'}},
+                    {'type': 'tool_use', 'id': 't2', 'name': 'Bash', 'input': {'cmd': 'b'}},
+                ]},
+                {'role': 'user', 'content': [
+                    # Deliberately reversed order vs assistant tool_use order
+                    {'type': 'tool_result', 'tool_use_id': 't2', 'content': 'OUT_2'},
+                    {'type': 'tool_result', 'tool_use_id': 't1', 'content': [{'type': 'text', 'text': 'OUT_1'}]},
+                    {'type': 'text', 'text': '<system-reminder>Keep reviewing.</system-reminder>'},
+                ]},
+            ],
+        })
+        self.assertTrue(oai['enable_thinking'])
+        self.assertEqual(len(oai['tools']), 1)
+        self.assertEqual(oai['messages'][0], {'role': 'system', 'content': 'Line A.\n\nLine B.'})
+        # Tool results must be reordered to match t1, t2 and <system-reminder> folded without a User turn.
+        self.assertEqual([m['role'] for m in oai['messages']], ['system', 'user', 'assistant', 'tool', 'tool'])
+        self.assertEqual(oai['messages'][3], {'role': 'tool', 'tool_call_id': 't1', 'content': 'OUT_1'})
+        self.assertEqual(
+            oai['messages'][4],
+            {'role': 'tool', 'tool_call_id': 't2', 'content': 'OUT_2\n\n<system-reminder>Keep reviewing.</system-reminder>'},
+        )
+
+    def test_anthropic_proxy_unique_ids_and_empty_error(self):
+        # 0-token empty response must fail closed with HTTP 502, never 200 end_turn.
+        status, err = openai_to_anthropic_response({
+            'choices': [{'message': {'content': ''}, 'finish_reason': 'stop'}],
+            'usage': {'prompt_tokens': 100, 'completion_tokens': 0},
+        })
+        self.assertEqual(status, 502)
+        self.assertEqual(err['type'], 'error')
+
+        # Unique tool_use IDs across repeated responses.
+        ids = set()
+        for _ in range(3):
+            st, body = openai_to_anthropic_response({
+                'model': 'ergo-uncensored-janght3',
+                'choices': [{
+                    'message': {
+                        'content': '',
+                        'tool_calls': [{'id': 'call_0', 'type': 'function', 'function': {'name': 'ping', 'arguments': '{"h":"a"}'}}],
+                    },
+                    'finish_reason': 'tool_calls',
+                }],
+                'usage': {'prompt_tokens': 20, 'completion_tokens': 10},
+            })
+            self.assertEqual(st, 200)
+            self.assertEqual(body['stop_reason'], 'tool_use')
+            ids.add(body['content'][0]['id'])
+        self.assertEqual(len(ids), 3)
+
+        # Streaming: empty 0-token upstream returns ok=False.
+        tr_empty = AnthropicSseTranslator('ergo-uncensored-janght3')
+        tr_empty.feed_line(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":50,"completion_tokens":0}}\n')
+        tr_empty.feed_line(b'data: [DONE]\n')
+        ok, payload = tr_empty.finalize()
+        self.assertFalse(ok)
+        self.assertEqual(payload['type'], 'error')
+
+        # Streaming: truncated mid-stream emits SSE error event, not end_turn.
+        tr_trunc = AnthropicSseTranslator('ergo-uncensored-janght3')
+        frames = tr_trunc.feed_line(b'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}\n')
+        self.assertTrue(any(b'event: message_start' in f for f in frames))
+        ok, tail = tr_trunc.finalize()
+        self.assertTrue(ok)
+        self.assertTrue(any(b'event: error' in f for f in tail))
+        self.assertFalse(any(b'end_turn' in f for f in tail))
 
 
 if __name__ == '__main__':

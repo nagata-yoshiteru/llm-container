@@ -77,9 +77,11 @@ def check_settings(env):
     _parse_csv4(env, 'ROCE_IF_NAME')
     _parse_csv4(env, 'IB_HCA_NAME')
     host_port = int(env.get('HOST_PORT', '8910'))
+    ergofront_port = int(env.get('ERGOFRONT_PORT', '8911'))
     ipc_port = int(env.get('IPC_PORT', '18700'))
-    if not (1 <= host_port <= 65535 and 1 <= ipc_port <= 65535) or host_port == ipc_port:
-        raise ValueError('HOST_PORT and IPC_PORT must be distinct valid TCP ports')
+    ports = (host_port, ergofront_port, ipc_port)
+    if any(not (1 <= p <= 65535) for p in ports) or len(set(ports)) != 3:
+        raise ValueError('HOST_PORT, ERGOFRONT_PORT, and IPC_PORT must be distinct valid TCP ports')
     kv_pages = int(env.get('KV_PAGES', '16384'))
     if not 1024 <= kv_pages <= 16384:
         raise ValueError('KV_PAGES must be in 1024..16384 (16384 = 1,048,576 context tokens)')

@@ -7,6 +7,7 @@ x-env: &env
   PACKED_DIR: /packed
   SERVED_MODEL_NAME: ${SERVED_MODEL_NAME:-ergo-uncensored-janght3}
   HOST_PORT: ${HOST_PORT:-8910}
+  ERGOFRONT_PORT: ${ERGOFRONT_PORT:-8911}
   IPC_PORT: ${IPC_PORT:-18700}
   STATE_PATH: /state
   NNODES: ${NNODES:-4}
@@ -71,6 +72,7 @@ x-model: &model
         create_host_path: false
     - ./scripts/entrypoint.sh:/opt/llm/entrypoint.sh:ro
     - ./scripts/ergo_config.py:/opt/llm/ergo_config.py:ro
+    - ./scripts/ergo_anthropic_proxy.py:/opt/llm/ergo_anthropic_proxy.py:ro
     - ./.cache/ergo-tp4/runtime/state:/state
     - /sys/class/infiniband:/sys/class/infiniband:ro
 
