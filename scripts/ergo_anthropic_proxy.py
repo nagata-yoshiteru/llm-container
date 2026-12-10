@@ -26,6 +26,8 @@ import os
 import re
 import socket
 import sys
+import threading
+import time
 import urllib.parse
 import uuid
 
@@ -690,6 +692,71 @@ def rewrite_models_response(raw_body, max_model_len):
     return json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
 
 
+class RequestTracker:
+    """Thread-safe tracker for in-flight inference requests and periodic status logging."""
+
+    def __init__(self, max_conc=4):
+        self.max_conc = max(1, int(max_conc))
+        self._lock = threading.Lock()
+        self._active = {}  # req_id -> [start_mono, streaming_bool]
+        self._completed = 0
+        self._errors = 0
+
+    def begin(self):
+        req_id = uuid.uuid4().hex
+        with self._lock:
+            self._active[req_id] = [time.monotonic(), False]
+        return req_id
+
+    def mark_streaming(self, req_id):
+        with self._lock:
+            entry = self._active.get(req_id)
+            if entry is not None:
+                entry[1] = True
+
+    def end(self, req_id, ok=True):
+        with self._lock:
+            self._active.pop(req_id, None)
+            if ok:
+                self._completed += 1
+            else:
+                self._errors += 1
+
+    def snapshot(self, now=None):
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            in_flight = len(self._active)
+            streaming = sum(1 for _, st in self._active.values() if st)
+            wait_or_pf = in_flight - streaming
+            oldest_s = max((now - t0 for t0, _ in self._active.values()), default=0.0)
+            queued_min = max(0, in_flight - self.max_conc)
+            return {
+                'in_flight': in_flight,
+                'max_conc': self.max_conc,
+                'queued_min': queued_min,
+                'wait_or_pf': wait_or_pf,
+                'streaming': streaming,
+                'oldest_s': oldest_s,
+                'total_ok': self._completed,
+                'total_err': self._errors,
+            }
+
+    def format_status(self, now=None):
+        s = self.snapshot(now=now)
+        if s['in_flight'] == 0:
+            return (
+                f"[ergo-proxy] status: in_flight=0 (max_conc={s['max_conc']}, queued=0) "
+                f"total_ok={s['total_ok']} total_err={s['total_err']}"
+            )
+        return (
+            f"[ergo-proxy] status: in_flight={s['in_flight']} "
+            f"(max_conc={s['max_conc']}, queued>={s['queued_min']}, "
+            f"wait_or_pf={s['wait_or_pf']}, streaming={s['streaming']}, "
+            f"oldest={s['oldest_s']:.1f}s) "
+            f"total_ok={s['total_ok']} total_err={s['total_err']}"
+        )
+
+
 class ErgoProxyServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -702,12 +769,14 @@ class ErgoProxyServer(ThreadingHTTPServer):
         api_key='',
         default_model='ergo-uncensored-janght3',
         max_model_len=0,
+        max_conc=4,
     ):
         self.upstream_host = upstream_host
         self.upstream_port = upstream_port
         self.api_key = api_key
         self.default_model = default_model
         self.max_model_len = max_model_len
+        self.tracker = RequestTracker(max_conc=max_conc)
         super().__init__(server_address, ErgoProxyHandler)
 
 
@@ -772,7 +841,7 @@ class ErgoProxyHandler(BaseHTTPRequestHandler):
             headers.update(extra)
         return headers
 
-    def _passthrough(self, method):
+    def _passthrough(self, method, track=False):
         body = self._read_body()
         fwd_headers = {}
         for k, v in self.headers.items():
@@ -780,10 +849,13 @@ class ErgoProxyHandler(BaseHTTPRequestHandler):
                 fwd_headers[k] = v
         if body:
             fwd_headers['Content-Length'] = str(len(body))
+        req_id = self.server.tracker.begin() if track else None
+        ok_status = False
         conn = http.client.HTTPConnection(self.server.upstream_host, self.server.upstream_port, timeout=3600)
         try:
             conn.request(method, self.path, body=body if body else None, headers=fwd_headers)
             resp = conn.getresponse()
+            ok_status = resp.status < 400
             self.send_response(resp.status, resp.reason)
             is_sse = 'text/event-stream' in (resp.getheader('Content-Type') or '').lower()
             for k, v in resp.getheaders():
@@ -803,11 +875,15 @@ class ErgoProxyHandler(BaseHTTPRequestHandler):
                     line = resp.readline()
                     if not line:
                         break
+                    if req_id is not None and line.startswith(b'data:'):
+                        self.server.tracker.mark_streaming(req_id)
                     self.wfile.write(f'{len(line):x}\r\n'.encode('ascii') + line + b'\r\n')
                     self.wfile.flush()
                 self.wfile.write(b'0\r\n\r\n')
                 self.wfile.flush()
             else:
+                if req_id is not None:
+                    self.server.tracker.mark_streaming(req_id)
                 while True:
                     chunk = resp.read(65536)
                     if not chunk:
@@ -817,6 +893,7 @@ class ErgoProxyHandler(BaseHTTPRequestHandler):
         except BrokenPipeError:
             pass
         except Exception as exc:
+            ok_status = False
             print(f'[ergo-proxy] passthrough error on {method} {self.path}: {exc}', file=sys.stderr, flush=True)
             try:
                 self._send_json(502, {
@@ -826,6 +903,8 @@ class ErgoProxyHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
         finally:
+            if req_id is not None:
+                self.server.tracker.end(req_id, ok=ok_status)
             conn.close()
 
     def _handle_anthropic_messages(self):
@@ -847,6 +926,8 @@ class ErgoProxyHandler(BaseHTTPRequestHandler):
         oai_bytes = json.dumps(oai_req, ensure_ascii=False).encode('utf-8')
         stream = bool(oai_req.get('stream'))
 
+        req_id = self.server.tracker.begin()
+        ok_status = False
         conn = http.client.HTTPConnection(self.server.upstream_host, self.server.upstream_port, timeout=3600)
         try:
             conn.request(
@@ -871,8 +952,10 @@ class ErgoProxyHandler(BaseHTTPRequestHandler):
 
             if not stream:
                 resp_bytes = resp.read()
+                self.server.tracker.mark_streaming(req_id)
                 oai_resp = json.loads(resp_bytes.decode('utf-8'))
                 status, ant_resp = openai_to_anthropic_response(oai_resp, fallback_model=oai_req['model'])
+                ok_status = status < 400
                 self._send_json(status, ant_resp)
                 return
 
@@ -888,6 +971,7 @@ class ErgoProxyHandler(BaseHTTPRequestHandler):
                     return
                 if not headers_sent:
                     headers_sent = True
+                    self.server.tracker.mark_streaming(req_id)
                     self.send_response(200)
                     self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
                     self.send_header('Cache-Control', 'no-cache')
@@ -909,6 +993,7 @@ class ErgoProxyHandler(BaseHTTPRequestHandler):
             if not ok:
                 self._send_json(502, tail)
             else:
+                ok_status = not any(b'event: error' in f for f in tail)
                 write_frames(tail)
                 if headers_sent:
                     self.wfile.write(b'0\r\n\r\n')
@@ -925,6 +1010,7 @@ class ErgoProxyHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
         finally:
+            self.server.tracker.end(req_id, ok=ok_status)
             conn.close()
 
     def _handle_count_tokens(self):
@@ -997,8 +1083,23 @@ class ErgoProxyHandler(BaseHTTPRequestHandler):
             self._handle_anthropic_messages()
         elif path == '/v1/messages/count_tokens':
             self._handle_count_tokens()
+        elif path in ('/v1/chat/completions', '/v1/responses'):
+            self._passthrough('POST', track=True)
         else:
             self._passthrough('POST')
+
+
+def _start_status_logger(tracker, interval_s, stop_event):
+    if interval_s <= 0:
+        return None
+
+    def loop():
+        while not stop_event.wait(interval_s):
+            print(tracker.format_status(), flush=True)
+
+    thread = threading.Thread(target=loop, name='ergo-status-logger', daemon=True)
+    thread.start()
+    return thread
 
 
 def main():
@@ -1010,6 +1111,13 @@ def main():
     parser.add_argument('--upstream-port', type=int, default=int(os.environ.get('ERGOFRONT_PORT', '8911')))
     parser.add_argument('--model-name', default=os.environ.get('SERVED_MODEL_NAME', 'ergo-uncensored-janght3'))
     parser.add_argument('--max-model-len', type=int, default=default_kv_pages * 64)
+    parser.add_argument('--max-conc', type=int, default=int(os.environ.get('MAX_CONC', '4')))
+    parser.add_argument(
+        '--status-interval',
+        type=float,
+        default=float(os.environ.get('STATUS_LOG_INTERVAL', '30')),
+        help='Periodic queue/in-flight status log interval in seconds (0 to disable)',
+    )
     parser.add_argument('--api-key', default=os.environ.get('ERGO_API_KEY', ''))
     args = parser.parse_args()
 
@@ -1020,11 +1128,15 @@ def main():
         api_key=args.api_key,
         default_model=args.model_name,
         max_model_len=args.max_model_len,
+        max_conc=args.max_conc,
     )
+    stop_event = threading.Event()
+    _start_status_logger(server.tracker, args.status_interval, stop_event)
     print(
         f'[ergo-proxy] Listening on http://{args.bind_host}:{args.bind_port} '
         f'-> ergofront http://{args.upstream_host}:{args.upstream_port} '
-        f'(/v1/messages adapter active, max_model_len={args.max_model_len})',
+        f'(/v1/messages adapter active, max_model_len={args.max_model_len}, '
+        f'status_interval={args.status_interval:g}s)',
         flush=True,
     )
     try:
@@ -1032,6 +1144,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        stop_event.set()
         server.server_close()
 
 

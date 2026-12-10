@@ -13,6 +13,7 @@ import unittest
 sys.dont_write_bytecode = True
 from ergo_anthropic_proxy import (
     AnthropicSseTranslator,
+    RequestTracker,
     anthropic_to_openai_request,
     openai_to_anthropic_response,
     rewrite_models_response,
@@ -362,6 +363,25 @@ echo "hello stderr" >&2
         self.assertIn('ct state established,related accept', out)
         self.assertIn('counter drop', out)
         self.assertIsNone(re.search(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', out))
+
+    def test_request_tracker_status_formatting(self):
+        tr = RequestTracker(max_conc=4)
+        self.assertIn('in_flight=0 (max_conc=4, queued=0)', tr.format_status())
+        ids = [tr.begin() for _ in range(6)]
+        tr.mark_streaming(ids[0])
+        tr.mark_streaming(ids[1])
+        line = tr.format_status()
+        self.assertIn('in_flight=6', line)
+        self.assertIn('queued>=2', line)
+        self.assertIn('wait_or_pf=4', line)
+        self.assertIn('streaming=2', line)
+        tr.end(ids[0], ok=True)
+        tr.end(ids[1], ok=False)
+        snap = tr.snapshot()
+        self.assertEqual(snap['in_flight'], 4)
+        self.assertEqual(snap['queued_min'], 0)
+        self.assertEqual(snap['total_ok'], 1)
+        self.assertEqual(snap['total_err'], 1)
 
 
 if __name__ == '__main__':

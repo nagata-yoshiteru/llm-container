@@ -130,14 +130,17 @@ FRONT_PID=$!
 wait_for_port "${ERGOFRONT_PORT}" "${FRONT_PID}"
 
 MAX_MODEL_LEN=$((KV_PAGES * 64))
-echo "Starting Anthropic Messages proxy on 0.0.0.0:${HOST_PORT} -> 127.0.0.1:${ERGOFRONT_PORT} (max_model_len=${MAX_MODEL_LEN})"
+STATUS_LOG_INTERVAL="${STATUS_LOG_INTERVAL:-30}"
+echo "Starting Anthropic Messages proxy on 0.0.0.0:${HOST_PORT} -> 127.0.0.1:${ERGOFRONT_PORT} (max_model_len=${MAX_MODEL_LEN}, status_interval=${STATUS_LOG_INTERVAL}s)"
 python3 -u /opt/llm/ergo_anthropic_proxy.py \
   --bind-host 0.0.0.0 \
   --bind-port "${HOST_PORT}" \
   --upstream-host 127.0.0.1 \
   --upstream-port "${ERGOFRONT_PORT}" \
   --model-name "${SERVED_MODEL_NAME}" \
-  --max-model-len "${MAX_MODEL_LEN}" &
+  --max-model-len "${MAX_MODEL_LEN}" \
+  --max-conc "${MAX_CONC}" \
+  --status-interval "${STATUS_LOG_INTERVAL}" &
 PROXY_PID=$!
 
 set +e
