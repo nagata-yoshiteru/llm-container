@@ -28,6 +28,7 @@ x-env: &env
   MAX_CONC: ${MAX_CONC:-4}
   USE_DSPARK: ${USE_DSPARK:-1}
   ERGO_API_KEY: ${ERGO_API_KEY:-}
+  HOME: /state
   CUDA_DEVICE_ORDER: PCI_BUS_ID
 
 x-model: &model
@@ -38,6 +39,7 @@ x-model: &model
     dockerfile: ../../../Dockerfile.ergo
     additional_contexts:
       local_patches: ./patches/ergo
+  user: "${ERGO_UID:-61234}:${ERGO_GID:-61234}"
   network_mode: host
   ipc: host
   init: true

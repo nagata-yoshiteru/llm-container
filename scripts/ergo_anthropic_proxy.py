@@ -421,14 +421,21 @@ def openai_to_anthropic_response(oai_resp, fallback_model='ergo-uncensored-jangh
 class AnthropicSseTranslator:
     """Stateful translator from ergofront OpenAI SSE events to Anthropic Messages SSE frames."""
 
-    def __init__(self, model_name):
+    # When tools are enabled and ergofront silently drops a malformed <ctrl3>...<ctrl4>
+    # tool call, usage.completion_tokens exceeds streamed visible deltas by the entire
+    # hidden tool call (typically 20-300+ tokens vs 0-3 control tokens normally).
+    DROPPED_TOOL_CALL_HIDDEN_THRESHOLD = 16
+
+    def __init__(self, model_name, tools_enabled=False):
         self.model_name = model_name
+        self.tools_enabled = bool(tools_enabled)
         self.message_id = _new_message_id()
         self.started = False
         self.next_index = 0
         self.open_kind = None
         self.open_index = None
         self.has_tool_use = False
+        self.visible_deltas = 0
         self.finish_reason = None
         self.input_tokens = 0
         self.output_tokens = 0
@@ -491,6 +498,7 @@ class AnthropicSseTranslator:
             delta = choice.get('delta') or {}
             rc = delta.get('reasoning_content')
             if rc:
+                self.visible_deltas += 1
                 frames.extend(self._ensure_started())
                 if self.open_kind != 'thinking':
                     frames.extend(self._close_open_block())
@@ -510,6 +518,7 @@ class AnthropicSseTranslator:
 
             ct = delta.get('content')
             if ct:
+                self.visible_deltas += 1
                 frames.extend(self._ensure_started())
                 if self.open_kind != 'text':
                     frames.extend(self._close_open_block())
@@ -603,6 +612,32 @@ class AnthropicSseTranslator:
                 'error': {
                     'type': 'api_error',
                     'message': 'Upstream stream terminated unexpectedly before completion',
+                },
+            }))
+            return True, frames
+
+        hidden_tokens = self.output_tokens - self.visible_deltas
+        if (
+            self.tools_enabled
+            and not self.has_tool_use
+            and self.finish_reason == 'stop'
+            and hidden_tokens >= self.DROPPED_TOOL_CALL_HIDDEN_THRESHOLD
+        ):
+            print(
+                f'[ergo-proxy] Detected silently dropped tool_call '
+                f'(output_tokens={self.output_tokens}, visible_deltas={self.visible_deltas}, '
+                f'hidden={hidden_tokens}); emitting SSE error for retry',
+                file=sys.stderr,
+                flush=True,
+            )
+            frames.append(_sse_frame('error', {
+                'type': 'error',
+                'error': {
+                    'type': 'api_error',
+                    'message': (
+                        f'Upstream dropped malformed tool_call ({hidden_tokens} hidden tokens); '
+                        f'please retry'
+                    ),
                 },
             }))
             return True, frames
@@ -841,7 +876,10 @@ class ErgoProxyHandler(BaseHTTPRequestHandler):
                 self._send_json(status, ant_resp)
                 return
 
-            translator = AnthropicSseTranslator(model_name=oai_req['model'])
+            translator = AnthropicSseTranslator(
+                model_name=oai_req['model'],
+                tools_enabled=bool(oai_req.get('tools')),
+            )
             headers_sent = False
 
             def write_frames(frames):

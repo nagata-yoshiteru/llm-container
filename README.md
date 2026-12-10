@@ -52,7 +52,23 @@ curl -fsS http://localhost:8910/v1/chat/completions \
   -d '{"model":"ergo-uncensored-janght3","messages":[{"role":"user","content":"19+23? Reply with the number."}],"max_tokens":32,"enable_thinking":false}'
 ```
 
-Anthropic Messages API (`/v1/messages`) と OpenAI Responses API (`/v1/responses`) も同じポート `8910` で利用できる。`head` コンテナ内では `ergofront` を `localhost:${ERGOFRONT_PORT:-8911}` で動かし、前段の `scripts/ergo_anthropic_proxy.py` が `/v1/messages` を `/v1/chat/completions` へ変換して、複数 `tool_result` の 1 対 1 `CodeExecutor` 展開、`<system-reminder>` の取り込み、一意な `tool_use.id` 発行、0 トークン／途中切断時のエラー返却、および `/v1/models` の `max_model_len` を `KV_PAGES * 64` へ合わせる書き換えを行う。`ERGO_API_KEY` を設定した場合は `Authorization: Bearer <key>` または `x-api-key: <key>` を付与する。
+Anthropic Messages API (`/v1/messages`) と OpenAI Responses API (`/v1/responses`) も同じポート `8910` で利用できる。`head` コンテナ内では `ergofront` を `localhost:${ERGOFRONT_PORT:-8911}` で動かし、前段の `scripts/ergo_anthropic_proxy.py` が `/v1/messages` を `/v1/chat/completions` へ変換して、複数 `tool_result` の 1 対 1 `CodeExecutor` 展開、`<system-reminder>` の取り込み、一意な `tool_use.id` 発行、0 トークン／途中切断／欠落 `tool_call` 検知時のエラー返却、および `/v1/models` の `max_model_len` を `KV_PAGES * 64` へ合わせる書き換えを行う。`ERGO_API_KEY` を設定した場合は `Authorization: Bearer <key>` または `x-api-key: <key>` を付与する。
+
+## 外向き通信の制限（egress 隔離）
+
+`ergo_rank` / `ergofront` はソース非公開のプリビルドバイナリのため、コンテナは専用非 root UID（`ERGO_UID=61234`）で実行する。各ホストで `scripts/egress-firewall.sh` を適用すると、この UID からの外向きパケットを次の 3 つだけに制限し、新規アウトバウンド接続や DNS 問い合わせをカーネル側（`nftables`）で遮断・カウントする。
+
+1. ループバック（`lo`）
+2. 4 本の直結光ポート（`ROCE_IF_NAME`）
+3. 受信済み API リクエストへの返信パケットのみ（`ct state established,related`）
+
+```bash
+./scripts/egress-firewall.sh render        # 適用される nftables ルールを確認（sudo 不要）
+sudo ./scripts/egress-firewall.sh apply    # .cache/.../state の所有者変更 + nftables 適用
+sudo ./scripts/egress-firewall.sh status   # 適用ルールとドロップカウンタ確認
+```
+
+ホスト再起動後も維持する場合は、`./scripts/egress-firewall.sh render` の出力を `/etc/nftables.conf` へ含めるか、起動時に `apply` を実行する。解除は `sudo ./scripts/egress-firewall.sh remove`。
 
 ## 切り戻し
 

@@ -94,6 +94,11 @@ def check_settings(env):
     use_dspark = env.get('USE_DSPARK', '1')
     if use_dspark not in ('0', '1'):
         raise ValueError('USE_DSPARK must be 0 or 1')
+    for id_key in ('ERGO_UID', 'ERGO_GID'):
+        if env.get(id_key, '').strip():
+            val = int(env[id_key])
+            if not 1000 <= val <= 65533:
+                raise ValueError(f'{id_key} must be a dedicated non-root ID in 1000..65533')
 
 
 def sha256_file(path):

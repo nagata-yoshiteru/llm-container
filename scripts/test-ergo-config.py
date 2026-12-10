@@ -124,6 +124,8 @@ class Configuration(unittest.TestCase):
             ('USE_DSPARK', 'maybe'),
             ('ERGOFRONT_PORT', self.env['HOST_PORT']),
             ('IPC_PORT', self.env['HOST_PORT']),
+            ('ERGO_UID', '0'),
+            ('ERGO_GID', '0'),
         ]:
             with self.subTest(key=key), self.assertRaises(ValueError):
                 check_settings(dict(self.env, **{key: value}))
@@ -320,7 +322,46 @@ echo "hello stderr" >&2
         unchanged = json.loads(rewrite_models_response(raw, 2097152).decode())
         self.assertEqual(unchanged['data'][0]['max_model_len'], 1048576)
         for role in ROLES:
-            self.assertEqual(self.composes[role]['services'][role]['oom_score_adj'], -250)
+            svc = self.composes[role]['services'][role]
+            self.assertEqual(svc['oom_score_adj'], -250)
+            self.assertEqual(svc['user'], f"{self.env.get('ERGO_UID', '61234')}:{self.env.get('ERGO_GID', '61234')}")
+
+    def test_dropped_tool_call_detection(self):
+        # Normal non-tool Japanese/English response: completion_tokens ~= visible_deltas -> end_turn.
+        tr_ok = AnthropicSseTranslator('ergo-uncensored-janght3', tools_enabled=True)
+        for tok in ('Hi', ' there', '!'):
+            tr_ok.feed_line(
+                ('data: ' + json.dumps({'choices': [{'delta': {'content': tok}, 'finish_reason': None}]}) + '\n').encode()
+            )
+        tr_ok.feed_line(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":5}}\n')
+        tr_ok.feed_line(b'data: [DONE]\n')
+        ok, tail = tr_ok.finalize()
+        self.assertTrue(ok)
+        self.assertTrue(any(b'"stop_reason":"end_turn"' in f for f in tail))
+
+        # Silently dropped malformed <ctrl3>...<ctrl4> tool call: 250 hidden tokens -> SSE error!
+        tr_drop = AnthropicSseTranslator('ergo-uncensored-janght3', tools_enabled=True)
+        for tok in ('Checking', ' file', '.'):
+            tr_drop.feed_line(
+                ('data: ' + json.dumps({'choices': [{'delta': {'content': tok}, 'finish_reason': None}]}) + '\n').encode()
+            )
+        tr_drop.feed_line(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":253}}\n')
+        tr_drop.feed_line(b'data: [DONE]\n')
+        ok, tail = tr_drop.finalize()
+        self.assertTrue(ok)
+        self.assertTrue(any(b'event: error' in f for f in tail))
+        self.assertFalse(any(b'end_turn' in f for f in tail))
+
+    def test_egress_firewall_render_contract(self):
+        out = subprocess.check_output(['bash', 'scripts/egress-firewall.sh', 'render'], cwd=ROOT, text=True)
+        uid = self.env.get('ERGO_UID', '61234')
+        self.assertIn(f'meta skuid != {uid} accept', out)
+        self.assertIn('oifname "lo" accept', out)
+        for iface in self.env['ROCE_IF_NAME'].split(','):
+            self.assertIn(f'"{iface.strip()}"', out)
+        self.assertIn('ct state established,related accept', out)
+        self.assertIn('counter drop', out)
+        self.assertIsNone(re.search(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', out))
 
 
 if __name__ == '__main__':
