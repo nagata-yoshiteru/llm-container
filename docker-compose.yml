@@ -23,7 +23,7 @@ x-env: &env
   IB_HCA_NAME: ${IB_HCA_NAME}
   ROCE_GID_INDEX: ${ROCE_GID_INDEX:-}
   ROCE_ADDR_RANGE: ${ROCE_ADDR_RANGE:?Set the RoCE /21 in .env}
-  KV_PAGES: ${KV_PAGES:-16384}
+  KV_PAGES: ${KV_PAGES:-8192}
   PREFILL_CHUNK: ${PREFILL_CHUNK:-8192}
   MAX_CONC: ${MAX_CONC:-4}
   USE_DSPARK: ${USE_DSPARK:-1}
@@ -54,7 +54,7 @@ x-model: &model
     stack: 67108864
     core: 0
   shm_size: 64gb
-  oom_score_adj: 1000
+  oom_score_adj: -250
   restart: "no"
   entrypoint: [bash, /opt/llm/entrypoint.sh]
   volumes:

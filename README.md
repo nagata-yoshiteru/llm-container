@@ -1,6 +1,6 @@
 # Ergo-UNCENSORED-JANGHT3.0 on 4 DGX Sparks
 
-4台のDGX Sparkを直結リングで構成し、[`jjang-ai/ergo-dealignai-dgx-spark`](https://github.com/jjang-ai/ergo-dealignai-dgx-spark) のネイティブランタイム（`ergo_rank` / `ergofront`）をDocker Composeで動かして `ergo-uncensored-janght3` を配信する。APIはheadのポート `8910` でOpenAI Chat Completions (`/v1/chat/completions`)、OpenAI Responses (`/v1/responses`)、Anthropic Messages (`/v1/messages`) を提供する。既定構成はKVプール16,384ページ（1,048,576トークン / 1Mコンテキスト）、prefix cache有効、同梱DSpark投機デコード有効、最大同時実行4。
+4台のDGX Sparkを直結リングで構成し、[`jjang-ai/ergo-dealignai-dgx-spark`](https://github.com/jjang-ai/ergo-dealignai-dgx-spark) のネイティブランタイム（`ergo_rank` / `ergofront`）をDocker Composeで動かして `ergo-uncensored-janght3` を配信する。APIはheadのポート `8910` でOpenAI Chat Completions (`/v1/chat/completions`)、OpenAI Responses (`/v1/responses`)、Anthropic Messages (`/v1/messages`) を提供する。既定構成はKVプール8,192ページ（524,288トークン / 512K共有コンテキスト、最大16,384ページ / 1Mまで設定可）、prefix cache有効、同梱DSpark投機デコード有効、最大同時実行4。
 
 ## 配線
 
@@ -52,7 +52,7 @@ curl -fsS http://localhost:8910/v1/chat/completions \
   -d '{"model":"ergo-uncensored-janght3","messages":[{"role":"user","content":"19+23? Reply with the number."}],"max_tokens":32,"enable_thinking":false}'
 ```
 
-Anthropic Messages API (`/v1/messages`) と OpenAI Responses API (`/v1/responses`) も同じポート `8910` で利用できる。`head` コンテナ内では `ergofront` を `localhost:${ERGOFRONT_PORT:-8911}` で動かし、前段の `scripts/ergo_anthropic_proxy.py` が `/v1/messages` を `/v1/chat/completions` へ変換して、複数 `tool_result` の 1 対 1 `CodeExecutor` 展開、`<system-reminder>` の取り込み、一意な `tool_use.id` 発行、および 0 トークン／途中切断時のエラー返却を行う。`ERGO_API_KEY` を設定した場合は `Authorization: Bearer <key>` または `x-api-key: <key>` を付与する。
+Anthropic Messages API (`/v1/messages`) と OpenAI Responses API (`/v1/responses`) も同じポート `8910` で利用できる。`head` コンテナ内では `ergofront` を `localhost:${ERGOFRONT_PORT:-8911}` で動かし、前段の `scripts/ergo_anthropic_proxy.py` が `/v1/messages` を `/v1/chat/completions` へ変換して、複数 `tool_result` の 1 対 1 `CodeExecutor` 展開、`<system-reminder>` の取り込み、一意な `tool_use.id` 発行、0 トークン／途中切断時のエラー返却、および `/v1/models` の `max_model_len` を `KV_PAGES * 64` へ合わせる書き換えを行う。`ERGO_API_KEY` を設定した場合は `Authorization: Bearer <key>` または `x-api-key: <key>` を付与する。
 
 ## 切り戻し
 

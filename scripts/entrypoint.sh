@@ -2,12 +2,26 @@
 # Validate settings, packed shard, and RoCEv2 GID, generate fleet.conf, then launch Ergo runtime.
 set -euo pipefail
 
+# Prefix all stdout/stderr lines with UTC ISO-8601 timestamps (YYYY-MM-DDTHH:MM:SS.mmmZ).
+if [[ "${ERGO_LOG_TIMESTAMPS:-1}" != "0" ]]; then
+  exec > >(python3 -S -u -c '
+import datetime, signal, sys
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+out = sys.stdout.buffer
+for line in sys.stdin.buffer:
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z "
+    out.write(ts.encode("ascii") + line)
+    out.flush()
+') 2>&1
+fi
+
 STATE_PATH="${STATE_PATH:-/state}"
 PACKED_DIR="${PACKED_DIR:-/packed}"
 IPC_PORT="${IPC_PORT:-18700}"
 HOST_PORT="${HOST_PORT:-8910}"
 ERGOFRONT_PORT="${ERGOFRONT_PORT:-8911}"
-KV_PAGES="${KV_PAGES:-16384}"
+KV_PAGES="${KV_PAGES:-8192}"
 PREFILL_CHUNK="${PREFILL_CHUNK:-8192}"
 MAX_CONC="${MAX_CONC:-4}"
 USE_DSPARK="${USE_DSPARK:-1}"
@@ -115,13 +129,15 @@ echo "Starting internal ergofront on 127.0.0.1:${ERGOFRONT_PORT} (model=${SERVED
 FRONT_PID=$!
 wait_for_port "${ERGOFRONT_PORT}" "${FRONT_PID}"
 
-echo "Starting Anthropic Messages proxy on 0.0.0.0:${HOST_PORT} -> 127.0.0.1:${ERGOFRONT_PORT}"
+MAX_MODEL_LEN=$((KV_PAGES * 64))
+echo "Starting Anthropic Messages proxy on 0.0.0.0:${HOST_PORT} -> 127.0.0.1:${ERGOFRONT_PORT} (max_model_len=${MAX_MODEL_LEN})"
 python3 -u /opt/llm/ergo_anthropic_proxy.py \
   --bind-host 0.0.0.0 \
   --bind-port "${HOST_PORT}" \
   --upstream-host 127.0.0.1 \
   --upstream-port "${ERGOFRONT_PORT}" \
-  --model-name "${SERVED_MODEL_NAME}" &
+  --model-name "${SERVED_MODEL_NAME}" \
+  --max-model-len "${MAX_MODEL_LEN}" &
 PROXY_PID=$!
 
 set +e

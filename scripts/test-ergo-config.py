@@ -15,6 +15,7 @@ from ergo_anthropic_proxy import (
     AnthropicSseTranslator,
     anthropic_to_openai_request,
     openai_to_anthropic_response,
+    rewrite_models_response,
 )
 from ergo_config import (
     HOST_OCTET,
@@ -282,6 +283,44 @@ class Configuration(unittest.TestCase):
         self.assertTrue(ok)
         self.assertTrue(any(b'event: error' in f for f in tail))
         self.assertFalse(any(b'end_turn' in f for f in tail))
+
+    def test_entrypoint_log_timestamp_format(self):
+        script = (ROOT / 'scripts/entrypoint.sh').read_text()
+        self.assertIn('ERGO_LOG_TIMESTAMPS', script)
+        out = subprocess.check_output(
+            ['bash', '-c', r'''
+exec > >(python3 -S -u -c '
+import datetime, signal, sys
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+out = sys.stdout.buffer
+for line in sys.stdin.buffer:
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z "
+    out.write(ts.encode("ascii") + line)
+    out.flush()
+') 2>&1
+echo "hello stdout"
+echo "hello stderr" >&2
+'''],
+            text=True,
+        )
+        lines = out.strip().splitlines()
+        self.assertEqual(len(lines), 2)
+        ts_re = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z ')
+        for line in lines:
+            self.assertRegex(line, ts_re)
+
+    def test_rewrite_models_max_model_len_and_oom_score_adj(self):
+        raw = json.dumps({
+            'object': 'list',
+            'data': [{'id': 'ergo-uncensored-janght3', 'max_model_len': 1048576}],
+        }).encode()
+        clamped = json.loads(rewrite_models_response(raw, 524288).decode())
+        self.assertEqual(clamped['data'][0]['max_model_len'], 524288)
+        unchanged = json.loads(rewrite_models_response(raw, 2097152).decode())
+        self.assertEqual(unchanged['data'][0]['max_model_len'], 1048576)
+        for role in ROLES:
+            self.assertEqual(self.composes[role]['services'][role]['oom_score_adj'], -250)
 
 
 if __name__ == '__main__':

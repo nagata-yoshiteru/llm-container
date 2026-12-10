@@ -628,15 +628,51 @@ def _estimate_tokens(payload):
     return max(1, len(raw) // 4)
 
 
+def rewrite_models_response(raw_body, max_model_len):
+    """Clamp /v1/models data[].max_model_len to the configured KV pool limit."""
+    if not max_model_len or max_model_len <= 0:
+        return raw_body
+    try:
+        payload = json.loads(raw_body.decode('utf-8'))
+    except Exception:
+        return raw_body
+    data = payload.get('data') if isinstance(payload, dict) else None
+    if not isinstance(data, list):
+        return raw_body
+    changed = False
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        orig = entry.get('max_model_len')
+        if isinstance(orig, int) and orig > max_model_len:
+            entry['max_model_len'] = max_model_len
+            changed = True
+        elif orig is None:
+            entry['max_model_len'] = max_model_len
+            changed = True
+    if not changed:
+        return raw_body
+    return json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+
+
 class ErgoProxyServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, server_address, upstream_host, upstream_port, api_key='', default_model='ergo-uncensored-janght3'):
+    def __init__(
+        self,
+        server_address,
+        upstream_host,
+        upstream_port,
+        api_key='',
+        default_model='ergo-uncensored-janght3',
+        max_model_len=0,
+    ):
         self.upstream_host = upstream_host
         self.upstream_port = upstream_port
         self.api_key = api_key
         self.default_model = default_model
+        self.max_model_len = max_model_len
         super().__init__(server_address, ErgoProxyHandler)
 
 
@@ -867,8 +903,49 @@ class ErgoProxyHandler(BaseHTTPRequestHandler):
             return
         self._send_json(200, {'input_tokens': _estimate_tokens(req)})
 
+    def _handle_models(self):
+        fwd_headers = {}
+        for k, v in self.headers.items():
+            if k.lower() not in HOP_BY_HOP_HEADERS:
+                fwd_headers[k] = v
+        conn = http.client.HTTPConnection(self.server.upstream_host, self.server.upstream_port, timeout=30)
+        try:
+            conn.request('GET', self.path, headers=fwd_headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status == 200 and self.server.max_model_len > 0:
+                raw = rewrite_models_response(raw, self.server.max_model_len)
+            self.send_response(resp.status, resp.reason)
+            for k, v in resp.getheaders():
+                lk = k.lower()
+                if lk in HOP_BY_HOP_HEADERS or lk == 'content-length':
+                    continue
+                self.send_header(k, v)
+            self.send_header('Content-Length', str(len(raw)))
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(raw)
+            self.wfile.flush()
+        except BrokenPipeError:
+            pass
+        except Exception as exc:
+            print(f'[ergo-proxy] /v1/models error: {exc}', file=sys.stderr, flush=True)
+            try:
+                self._send_json(502, {
+                    'type': 'error',
+                    'error': {'type': 'api_error', 'message': f'Upstream error: {exc}'},
+                })
+            except Exception:
+                pass
+        finally:
+            conn.close()
+
     def do_GET(self):
-        self._passthrough('GET')
+        path = urllib.parse.urlsplit(self.path).path.rstrip('/')
+        if path == '/v1/models':
+            self._handle_models()
+        else:
+            self._passthrough('GET')
 
     def do_HEAD(self):
         self._passthrough('HEAD')
@@ -887,12 +964,14 @@ class ErgoProxyHandler(BaseHTTPRequestHandler):
 
 
 def main():
+    default_kv_pages = int(os.environ.get('KV_PAGES', '8192'))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bind-host', default='0.0.0.0')
     parser.add_argument('--bind-port', type=int, default=int(os.environ.get('HOST_PORT', '8910')))
     parser.add_argument('--upstream-host', default='127.0.0.1')
     parser.add_argument('--upstream-port', type=int, default=int(os.environ.get('ERGOFRONT_PORT', '8911')))
     parser.add_argument('--model-name', default=os.environ.get('SERVED_MODEL_NAME', 'ergo-uncensored-janght3'))
+    parser.add_argument('--max-model-len', type=int, default=default_kv_pages * 64)
     parser.add_argument('--api-key', default=os.environ.get('ERGO_API_KEY', ''))
     args = parser.parse_args()
 
@@ -902,11 +981,12 @@ def main():
         upstream_port=args.upstream_port,
         api_key=args.api_key,
         default_model=args.model_name,
+        max_model_len=args.max_model_len,
     )
     print(
         f'[ergo-proxy] Listening on http://{args.bind_host}:{args.bind_port} '
         f'-> ergofront http://{args.upstream_host}:{args.upstream_port} '
-        f'(/v1/messages adapter active)',
+        f'(/v1/messages adapter active, max_model_len={args.max_model_len})',
         flush=True,
     )
     try:
