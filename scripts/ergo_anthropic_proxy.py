@@ -1103,7 +1103,7 @@ def _start_status_logger(tracker, interval_s, stop_event):
 
 
 def main():
-    default_kv_pages = int(os.environ.get('KV_PAGES', '8192'))
+    default_kv_pages = int(os.environ.get('KV_PAGES', '16384'))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bind-host', default='0.0.0.0')
     parser.add_argument('--bind-port', type=int, default=int(os.environ.get('HOST_PORT', '8910')))

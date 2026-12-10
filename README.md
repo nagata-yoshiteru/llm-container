@@ -1,6 +1,6 @@
 # Ergo-UNCENSORED-JANGHT3.0 on 4 DGX Sparks
 
-4台のDGX Sparkを直結リングで構成し、[`jjang-ai/ergo-dealignai-dgx-spark`](https://github.com/jjang-ai/ergo-dealignai-dgx-spark) のネイティブランタイム（`ergo_rank` / `ergofront`）をDocker Composeで動かして `ergo-uncensored-janght3` を配信する。APIはheadのポート `8910` でOpenAI Chat Completions (`/v1/chat/completions`)、OpenAI Responses (`/v1/responses`)、Anthropic Messages (`/v1/messages`) を提供する。既定構成はKVプール8,192ページ（524,288トークン / 512K共有コンテキスト、最大16,384ページ / 1Mまで設定可）、prefix cache有効、同梱DSpark投機デコード有効、最大同時実行4。
+4台のDGX Sparkを直結リングで構成し、[`jjang-ai/ergo-dealignai-dgx-spark`](https://github.com/jjang-ai/ergo-dealignai-dgx-spark) のネイティブランタイム（`ergo_rank` / `ergofront`）をDocker Composeで動かして `ergo-uncensored-janght3` を配信する。APIはheadのポート `8910` でOpenAI Chat Completions (`/v1/chat/completions`)、OpenAI Responses (`/v1/responses`)、Anthropic Messages (`/v1/messages`) を提供する。既定構成はKVプール16,384ページ（1,048,576トークン / 1M共有コンテキスト）、prefix cache有効、同梱DSpark投機デコード有効、最大同時実行4。KVプールは同時実行スロット間で共有されるため、`KV_PAGES` を下げる場合は `MAX_CONC` も合わせて調整する（全スロット稼働中にKVページが枯渇すると `E0156` で停止する）。
 
 ## 配線
 
