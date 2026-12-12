@@ -15,6 +15,7 @@ from ergo_anthropic_proxy import (
     AnthropicSseTranslator,
     RequestTracker,
     anthropic_to_openai_request,
+    check_input_length,
     openai_to_anthropic_response,
     rewrite_models_response,
 )
@@ -122,6 +123,8 @@ class Configuration(unittest.TestCase):
             ('KV_PAGES', '32768'),
             ('PREFILL_CHUNK', '500'),
             ('MAX_CONC', '8'),
+            ('MAX_MODEL_LEN', str(int(self.env.get('KV_PAGES', '12288')) * 64 + 1)),
+            ('MAX_MODEL_LEN', '512'),
             ('USE_DSPARK', 'maybe'),
             ('ERGOFRONT_PORT', self.env['HOST_PORT']),
             ('IPC_PORT', self.env['HOST_PORT']),
@@ -382,6 +385,25 @@ echo "hello stderr" >&2
         self.assertEqual(snap['queued_min'], 0)
         self.assertEqual(snap['total_ok'], 1)
         self.assertEqual(snap['total_err'], 1)
+
+    def test_max_model_len_input_limit_gate(self):
+        small_req = {'messages': [{'role': 'user', 'content': 'hello world'}]}
+        ok, est = check_input_length(small_req, 524288)
+        self.assertTrue(ok)
+        self.assertLess(est, 100)
+
+        huge_req = {'messages': [{'role': 'user', 'content': 'x' * 5000}]}
+        ok_over, est_over = check_input_length(huge_req, 1024)
+        self.assertFalse(ok_over)
+        self.assertGreater(est_over, 1024)
+        ok_under, _ = check_input_length(huge_req, 2048)
+        self.assertTrue(ok_under)
+
+        # Output-only fields like max_tokens do not push a small input over the limit.
+        small_with_meta = {'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 32000}
+        ok_meta, est_meta = check_input_length(small_with_meta, 64)
+        self.assertTrue(ok_meta)
+        self.assertLess(est_meta, 64)
 
 
 if __name__ == '__main__':

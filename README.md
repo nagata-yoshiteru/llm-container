@@ -1,6 +1,6 @@
 # Ergo-UNCENSORED-JANGHT3.0 on 4 DGX Sparks
 
-4台のDGX Sparkを直結リングで構成し、[`jjang-ai/ergo-dealignai-dgx-spark`](https://github.com/jjang-ai/ergo-dealignai-dgx-spark) のネイティブランタイム（`ergo_rank` / `ergofront`）をDocker Composeで動かして `ergo-uncensored-janght3` を配信する。APIはheadのポート `8910` でOpenAI Chat Completions (`/v1/chat/completions`)、OpenAI Responses (`/v1/responses`)、Anthropic Messages (`/v1/messages`) を提供する。既定構成はKVプール16,384ページ（1,048,576トークン / 1M共有コンテキスト）、prefix cache有効、同梱DSpark投機デコード有効、最大同時実行4。KVプールは同時実行スロット間で共有されるため、`KV_PAGES` を下げる場合は `MAX_CONC` も合わせて調整する（全スロット稼働中にKVページが枯渇すると `E0156` で停止する）。
+4台のDGX Sparkを直結リングで構成し、[`jjang-ai/ergo-dealignai-dgx-spark`](https://github.com/jjang-ai/ergo-dealignai-dgx-spark) のネイティブランタイム（`ergo_rank` / `ergofront`）をDocker Composeで動かして `ergo-uncensored-janght3` を配信する。APIはheadのポート `8910` でOpenAI Chat Completions (`/v1/chat/completions`)、OpenAI Responses (`/v1/responses`)、Anthropic Messages (`/v1/messages`) を提供する。既定構成はKVプール12,288ページ（786,432トークン / 768K共有プール、最大16,384ページ / 1Mまで設定可）、最大入力長 `MAX_MODEL_LEN=524288`（512K）、prefix cache有効、同梱DSpark投機デコード有効、最大同時実行3。KVプールは同時実行スロット間で共有されるため、`KV_PAGES` と `MAX_CONC` は合わせて調整する（全スロット稼働中にKVページが枯渇すると `E0156` で停止する）。
 
 ## 配線
 
@@ -52,7 +52,7 @@ curl -fsS http://localhost:8910/v1/chat/completions \
   -d '{"model":"ergo-uncensored-janght3","messages":[{"role":"user","content":"19+23? Reply with the number."}],"max_tokens":32,"enable_thinking":false}'
 ```
 
-Anthropic Messages API (`/v1/messages`) と OpenAI Responses API (`/v1/responses`) も同じポート `8910` で利用できる。`head` コンテナ内では `ergofront` を `localhost:${ERGOFRONT_PORT:-8911}` で動かし、前段の `scripts/ergo_anthropic_proxy.py` が `/v1/messages` を `/v1/chat/completions` へ変換して、複数 `tool_result` の 1 対 1 `CodeExecutor` 展開、`<system-reminder>` の取り込み、一意な `tool_use.id` 発行、0 トークン／途中切断／欠落 `tool_call` 検知時のエラー返却、および `/v1/models` の `max_model_len` を `KV_PAGES * 64` へ合わせる書き換えを行う。`ERGO_API_KEY` を設定した場合は `Authorization: Bearer <key>` または `x-api-key: <key>` を付与する。
+Anthropic Messages API (`/v1/messages`) と OpenAI Responses API (`/v1/responses`) も同じポート `8910` で利用できる。`head` コンテナ内では `ergofront` を `localhost:${ERGOFRONT_PORT:-8911}` で動かし、前段の `scripts/ergo_anthropic_proxy.py` が `/v1/messages` を `/v1/chat/completions` へ変換して、複数 `tool_result` の 1 対 1 `CodeExecutor` 展開、`<system-reminder>` の取り込み、一意な `tool_use.id` 発行、0 トークン／途中切断／欠落 `tool_call` 検知時のエラー返却、および `/v1/models` の `max_model_len` 表示と入力長上限を `MAX_MODEL_LEN`（既定 524,288 / 超過時は HTTP 400 で拒否）へ合わせる処理を行う。`ERGO_API_KEY` を設定した場合は `Authorization: Bearer <key>` または `x-api-key: <key>` を付与する。
 
 ## 外向き通信の制限（egress 隔離）
 

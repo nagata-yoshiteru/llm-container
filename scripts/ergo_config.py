@@ -82,15 +82,20 @@ def check_settings(env):
     ports = (host_port, ergofront_port, ipc_port)
     if any(not (1 <= p <= 65535) for p in ports) or len(set(ports)) != 3:
         raise ValueError('HOST_PORT, ERGOFRONT_PORT, and IPC_PORT must be distinct valid TCP ports')
-    kv_pages = int(env.get('KV_PAGES', '16384'))
+    kv_pages = int(env.get('KV_PAGES', '12288'))
     if not 1024 <= kv_pages <= 16384:
         raise ValueError('KV_PAGES must be in 1024..16384 (16384 = 1,048,576 context tokens)')
     prefill_chunk = int(env.get('PREFILL_CHUNK', '8192'))
     if not (512 <= prefill_chunk <= 16384 and prefill_chunk % 256 == 0):
         raise ValueError('PREFILL_CHUNK must be a multiple of 256 in 512..16384')
-    max_conc = int(env.get('MAX_CONC', '4'))
+    max_conc = int(env.get('MAX_CONC', '3'))
     if not 1 <= max_conc <= 4:
         raise ValueError('MAX_CONC must be in 1..4')
+    kv_pool_tokens = kv_pages * 64
+    max_model_len_raw = env.get('MAX_MODEL_LEN', '').strip()
+    max_model_len = int(max_model_len_raw) if max_model_len_raw else min(524288, kv_pool_tokens)
+    if not 1024 <= max_model_len <= kv_pool_tokens:
+        raise ValueError(f'MAX_MODEL_LEN must be in 1024..{kv_pool_tokens} (KV_PAGES * 64)')
     use_dspark = env.get('USE_DSPARK', '1')
     if use_dspark not in ('0', '1'):
         raise ValueError('USE_DSPARK must be 0 or 1')

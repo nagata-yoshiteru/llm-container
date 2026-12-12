@@ -659,10 +659,26 @@ class AnthropicSseTranslator:
         return True, frames
 
 
+_INPUT_TOKEN_FIELDS = ('system', 'messages', 'tools', 'input', 'instructions', 'prompt')
+
+
 def _estimate_tokens(payload):
-    """Lightweight rough token estimate for /v1/messages/count_tokens."""
-    raw = json.dumps(payload, ensure_ascii=False)
+    """Lightweight UTF-8 byte-based token estimate for count_tokens and input-length gating."""
+    if isinstance(payload, dict):
+        subset = {k: payload[k] for k in _INPUT_TOKEN_FIELDS if k in payload}
+        target = subset if subset else payload
+    else:
+        target = payload
+    raw = json.dumps(target, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     return max(1, len(raw) // 4)
+
+
+def check_input_length(payload, max_model_len):
+    """Return (allowed, estimated_tokens) for a request payload against max_model_len."""
+    est = _estimate_tokens(payload)
+    if not max_model_len or max_model_len <= 0:
+        return True, est
+    return est <= max_model_len, est
 
 
 def rewrite_models_response(raw_body, max_model_len):
@@ -843,6 +859,31 @@ class ErgoProxyHandler(BaseHTTPRequestHandler):
 
     def _passthrough(self, method, track=False):
         body = self._read_body()
+        if track and body and self.server.max_model_len > 0 and len(body) >= self.server.max_model_len:
+            try:
+                req_obj = json.loads(body.decode('utf-8'))
+            except Exception:
+                req_obj = None
+            if isinstance(req_obj, dict):
+                ok_len, est_toks = check_input_length(req_obj, self.server.max_model_len)
+                if not ok_len:
+                    print(
+                        f'[ergo-proxy] Rejected {self.path}: estimated {est_toks} input tokens > '
+                        f'{self.server.max_model_len}',
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    self._send_json(400, {
+                        'error': {
+                            'type': 'invalid_request_error',
+                            'code': 'context_length_exceeded',
+                            'message': (
+                                f"This model's maximum context length is {self.server.max_model_len} tokens. "
+                                f'However, your input resulted in approximately {est_toks} tokens.'
+                            ),
+                        },
+                    })
+                    return
         fwd_headers = {}
         for k, v in self.headers.items():
             if k.lower() not in HOP_BY_HOP_HEADERS:
@@ -921,6 +962,24 @@ class ErgoProxyHandler(BaseHTTPRequestHandler):
                 'error': {'type': 'invalid_request_error', 'message': f'Invalid JSON: {exc}'},
             })
             return
+
+        if self.server.max_model_len > 0:
+            ok_len, est_toks = check_input_length(req, self.server.max_model_len)
+            if not ok_len:
+                print(
+                    f'[ergo-proxy] Rejected /v1/messages: estimated {est_toks} input tokens > '
+                    f'{self.server.max_model_len}',
+                    file=sys.stderr,
+                    flush=True,
+                )
+                self._send_json(400, {
+                    'type': 'error',
+                    'error': {
+                        'type': 'invalid_request_error',
+                        'message': f'prompt is too long: {est_toks} tokens > {self.server.max_model_len} maximum',
+                    },
+                })
+                return
 
         oai_req = anthropic_to_openai_request(req, default_model=self.server.default_model)
         oai_bytes = json.dumps(oai_req, ensure_ascii=False).encode('utf-8')
@@ -1103,15 +1162,19 @@ def _start_status_logger(tracker, interval_s, stop_event):
 
 
 def main():
-    default_kv_pages = int(os.environ.get('KV_PAGES', '16384'))
+    default_kv_pages = int(os.environ.get('KV_PAGES', '12288'))
+    default_max_model_len = min(
+        int(os.environ.get('MAX_MODEL_LEN', '524288')),
+        default_kv_pages * 64,
+    )
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bind-host', default='0.0.0.0')
     parser.add_argument('--bind-port', type=int, default=int(os.environ.get('HOST_PORT', '8910')))
     parser.add_argument('--upstream-host', default='127.0.0.1')
     parser.add_argument('--upstream-port', type=int, default=int(os.environ.get('ERGOFRONT_PORT', '8911')))
     parser.add_argument('--model-name', default=os.environ.get('SERVED_MODEL_NAME', 'ergo-uncensored-janght3'))
-    parser.add_argument('--max-model-len', type=int, default=default_kv_pages * 64)
-    parser.add_argument('--max-conc', type=int, default=int(os.environ.get('MAX_CONC', '4')))
+    parser.add_argument('--max-model-len', type=int, default=default_max_model_len)
+    parser.add_argument('--max-conc', type=int, default=int(os.environ.get('MAX_CONC', '3')))
     parser.add_argument(
         '--status-interval',
         type=float,

@@ -21,9 +21,10 @@ PACKED_DIR="${PACKED_DIR:-/packed}"
 IPC_PORT="${IPC_PORT:-18700}"
 HOST_PORT="${HOST_PORT:-8910}"
 ERGOFRONT_PORT="${ERGOFRONT_PORT:-8911}"
-KV_PAGES="${KV_PAGES:-16384}"
+KV_PAGES="${KV_PAGES:-12288}"
 PREFILL_CHUNK="${PREFILL_CHUNK:-8192}"
-MAX_CONC="${MAX_CONC:-4}"
+MAX_CONC="${MAX_CONC:-3}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-524288}"
 USE_DSPARK="${USE_DSPARK:-1}"
 FLEET_CONF="${STATE_PATH}/fleet.conf"
 
@@ -129,7 +130,10 @@ echo "Starting internal ergofront on 127.0.0.1:${ERGOFRONT_PORT} (model=${SERVED
 FRONT_PID=$!
 wait_for_port "${ERGOFRONT_PORT}" "${FRONT_PID}"
 
-MAX_MODEL_LEN=$((KV_PAGES * 64))
+KV_POOL_TOKENS=$((KV_PAGES * 64))
+if (( MAX_MODEL_LEN > KV_POOL_TOKENS )); then
+  MAX_MODEL_LEN="${KV_POOL_TOKENS}"
+fi
 STATUS_LOG_INTERVAL="${STATUS_LOG_INTERVAL:-30}"
 echo "Starting Anthropic Messages proxy on 0.0.0.0:${HOST_PORT} -> 127.0.0.1:${ERGOFRONT_PORT} (max_model_len=${MAX_MODEL_LEN}, status_interval=${STATUS_LOG_INTERVAL}s)"
 python3 -u /opt/llm/ergo_anthropic_proxy.py \
