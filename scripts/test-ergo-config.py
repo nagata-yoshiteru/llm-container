@@ -405,6 +405,65 @@ echo "hello stderr" >&2
         self.assertTrue(ok_meta)
         self.assertLess(est_meta, 64)
 
+    def test_thinking_delta_coalescing(self):
+        now = [100.0]
+        tr = AnthropicSseTranslator(
+            'ergo-uncensored-janght3',
+            tools_enabled=True,
+            thinking_coalesce_chars=64,
+            thinking_coalesce_seconds=5.0,
+            clock=lambda: now[0],
+        )
+        all_frames = []
+        # 1st token immediately emits message_start + content_block_start, but buffers thinking text.
+        first = tr.feed_line(b'data: {"choices":[{"delta":{"reasoning_content":"abcd"},"finish_reason":null}]}\n')
+        all_frames.extend(first)
+        self.assertTrue(any(b'event: message_start' in f for f in first))
+        self.assertTrue(any(b'event: content_block_start' in f for f in first))
+        self.assertFalse(any(b'"thinking_delta"' in f for f in first))
+
+        # Feed 31 more 4-char tokens (total 128 chars -> 2 char-threshold flushes of 64 chars each).
+        for _ in range(31):
+            all_frames.extend(
+                tr.feed_line(b'data: {"choices":[{"delta":{"reasoning_content":"abcd"},"finish_reason":null}]}\n')
+            )
+        # Feed 2 more tokens (8 chars), advance clock by 5.1s, feed 1 more token (4 chars) -> time-based flush.
+        for _ in range(2):
+            all_frames.extend(
+                tr.feed_line(b'data: {"choices":[{"delta":{"reasoning_content":"efgh"},"finish_reason":null}]}\n')
+            )
+        now[0] += 5.1
+        all_frames.extend(
+            tr.feed_line(b'data: {"choices":[{"delta":{"reasoning_content":"ijkl"},"finish_reason":null}]}\n')
+        )
+        # Feed 1 trailing thinking token, then transition to text -> flushes remainder before content_block_stop.
+        all_frames.extend(
+            tr.feed_line(b'data: {"choices":[{"delta":{"reasoning_content":"tail"},"finish_reason":null}]}\n')
+        )
+        all_frames.extend(
+            tr.feed_line(b'data: {"choices":[{"delta":{"content":"Done."},"finish_reason":null}]}\n')
+        )
+        all_frames.extend(
+            tr.feed_line(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":50,"completion_tokens":37}}\n')
+        )
+        all_frames.extend(tr.feed_line(b'data: [DONE]\n'))
+        ok, tail = tr.finalize()
+        self.assertTrue(ok)
+        all_frames.extend(tail)
+
+        thinking_chunks = []
+        for frame in all_frames:
+            if b'"thinking_delta"' in frame:
+                data_line = [ln for ln in frame.splitlines() if ln.startswith(b'data: ')][0]
+                thinking_chunks.append(json.loads(data_line[6:].decode())['delta']['thinking'])
+
+        # 36 raw tokens coalesced into 4 thinking_delta frames without losing a single character.
+        self.assertEqual(len(thinking_chunks), 4)
+        self.assertEqual(''.join(thinking_chunks), 'abcd' * 32 + 'efgh' * 2 + 'ijkl' + 'tail')
+        # visible_deltas still counts raw upstream tokens (36 thinking + 1 text = 37) for dropped-tool check.
+        self.assertEqual(tr.visible_deltas, 37)
+        self.assertTrue(any(b'"stop_reason":"end_turn"' in f for f in all_frames))
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

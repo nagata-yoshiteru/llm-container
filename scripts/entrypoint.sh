@@ -135,7 +135,9 @@ if (( MAX_MODEL_LEN > KV_POOL_TOKENS )); then
   MAX_MODEL_LEN="${KV_POOL_TOKENS}"
 fi
 STATUS_LOG_INTERVAL="${STATUS_LOG_INTERVAL:-30}"
-echo "Starting Anthropic Messages proxy on 0.0.0.0:${HOST_PORT} -> 127.0.0.1:${ERGOFRONT_PORT} (max_model_len=${MAX_MODEL_LEN}, status_interval=${STATUS_LOG_INTERVAL}s)"
+THINKING_COALESCE_CHARS="${THINKING_COALESCE_CHARS:-512}"
+THINKING_COALESCE_SECONDS="${THINKING_COALESCE_SECONDS:-5}"
+echo "Starting Anthropic Messages proxy on 0.0.0.0:${HOST_PORT} -> 127.0.0.1:${ERGOFRONT_PORT} (max_model_len=${MAX_MODEL_LEN}, status_interval=${STATUS_LOG_INTERVAL}s, thinking_coalesce=${THINKING_COALESCE_CHARS}ch/${THINKING_COALESCE_SECONDS}s)"
 python3 -u /opt/llm/ergo_anthropic_proxy.py \
   --bind-host 0.0.0.0 \
   --bind-port "${HOST_PORT}" \
@@ -144,7 +146,9 @@ python3 -u /opt/llm/ergo_anthropic_proxy.py \
   --model-name "${SERVED_MODEL_NAME}" \
   --max-model-len "${MAX_MODEL_LEN}" \
   --max-conc "${MAX_CONC}" \
-  --status-interval "${STATUS_LOG_INTERVAL}" &
+  --status-interval "${STATUS_LOG_INTERVAL}" \
+  --thinking-coalesce-chars "${THINKING_COALESCE_CHARS}" \
+  --thinking-coalesce-seconds "${THINKING_COALESCE_SECONDS}" &
 PROXY_PID=$!
 
 set +e

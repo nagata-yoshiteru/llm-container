@@ -428,14 +428,27 @@ class AnthropicSseTranslator:
     # hidden tool call (typically 20-300+ tokens vs 0-3 control tokens normally).
     DROPPED_TOOL_CALL_HIDDEN_THRESHOLD = 16
 
-    def __init__(self, model_name, tools_enabled=False):
+    def __init__(
+        self,
+        model_name,
+        tools_enabled=False,
+        thinking_coalesce_chars=512,
+        thinking_coalesce_seconds=5.0,
+        clock=time.monotonic,
+    ):
         self.model_name = model_name
         self.tools_enabled = bool(tools_enabled)
+        self.thinking_coalesce_chars = int(thinking_coalesce_chars)
+        self.thinking_coalesce_seconds = float(thinking_coalesce_seconds)
+        self._clock = clock
         self.message_id = _new_message_id()
         self.started = False
         self.next_index = 0
         self.open_kind = None
         self.open_index = None
+        self._thinking_buf = []
+        self._thinking_buf_len = 0
+        self._thinking_last_flush = None
         self.has_tool_use = False
         self.visible_deltas = 0
         self.finish_reason = None
@@ -464,16 +477,32 @@ class AnthropicSseTranslator:
             },
         })]
 
+    def _flush_thinking(self, now=None):
+        if not self._thinking_buf or self.open_kind != 'thinking':
+            return []
+        text = ''.join(self._thinking_buf)
+        self._thinking_buf = []
+        self._thinking_buf_len = 0
+        self._thinking_last_flush = self._clock() if now is None else now
+        return [_sse_frame('content_block_delta', {
+            'type': 'content_block_delta',
+            'index': self.open_index,
+            'delta': {'type': 'thinking_delta', 'thinking': text},
+        })]
+
     def _close_open_block(self):
         if self.open_kind is None:
             return []
+        frames = self._flush_thinking()
         idx = self.open_index
         self.open_kind = None
         self.open_index = None
-        return [_sse_frame('content_block_stop', {
+        self._thinking_last_flush = None
+        frames.append(_sse_frame('content_block_stop', {
             'type': 'content_block_stop',
             'index': idx,
-        })]
+        }))
+        return frames
 
     def feed_line(self, raw_line):
         """Consume one raw line from upstream SSE and return a list of encoded Anthropic SSE frames."""
@@ -507,16 +536,33 @@ class AnthropicSseTranslator:
                     self.open_kind = 'thinking'
                     self.open_index = self.next_index
                     self.next_index += 1
+                    self._thinking_last_flush = self._clock()
                     frames.append(_sse_frame('content_block_start', {
                         'type': 'content_block_start',
                         'index': self.open_index,
                         'content_block': {'type': 'thinking', 'thinking': ''},
                     }))
-                frames.append(_sse_frame('content_block_delta', {
-                    'type': 'content_block_delta',
-                    'index': self.open_index,
-                    'delta': {'type': 'thinking_delta', 'thinking': rc},
-                }))
+                if self.thinking_coalesce_chars <= 0 and self.thinking_coalesce_seconds <= 0:
+                    frames.append(_sse_frame('content_block_delta', {
+                        'type': 'content_block_delta',
+                        'index': self.open_index,
+                        'delta': {'type': 'thinking_delta', 'thinking': rc},
+                    }))
+                else:
+                    self._thinking_buf.append(rc)
+                    self._thinking_buf_len += len(rc)
+                    now = self._clock()
+                    chars_hit = (
+                        self.thinking_coalesce_chars > 0
+                        and self._thinking_buf_len >= self.thinking_coalesce_chars
+                    )
+                    time_hit = (
+                        self.thinking_coalesce_seconds > 0
+                        and self._thinking_last_flush is not None
+                        and (now - self._thinking_last_flush) >= self.thinking_coalesce_seconds
+                    )
+                    if chars_hit or time_hit:
+                        frames.extend(self._flush_thinking(now=now))
 
             ct = delta.get('content')
             if ct:
@@ -786,12 +832,16 @@ class ErgoProxyServer(ThreadingHTTPServer):
         default_model='ergo-uncensored-janght3',
         max_model_len=0,
         max_conc=4,
+        thinking_coalesce_chars=512,
+        thinking_coalesce_seconds=5.0,
     ):
         self.upstream_host = upstream_host
         self.upstream_port = upstream_port
         self.api_key = api_key
         self.default_model = default_model
         self.max_model_len = max_model_len
+        self.thinking_coalesce_chars = int(thinking_coalesce_chars)
+        self.thinking_coalesce_seconds = float(thinking_coalesce_seconds)
         self.tracker = RequestTracker(max_conc=max_conc)
         super().__init__(server_address, ErgoProxyHandler)
 
@@ -1021,6 +1071,8 @@ class ErgoProxyHandler(BaseHTTPRequestHandler):
             translator = AnthropicSseTranslator(
                 model_name=oai_req['model'],
                 tools_enabled=bool(oai_req.get('tools')),
+                thinking_coalesce_chars=self.server.thinking_coalesce_chars,
+                thinking_coalesce_seconds=self.server.thinking_coalesce_seconds,
             )
             headers_sent = False
 
@@ -1181,6 +1233,18 @@ def main():
         default=float(os.environ.get('STATUS_LOG_INTERVAL', '30')),
         help='Periodic queue/in-flight status log interval in seconds (0 to disable)',
     )
+    parser.add_argument(
+        '--thinking-coalesce-chars',
+        type=int,
+        default=int(os.environ.get('THINKING_COALESCE_CHARS', '512')),
+        help='Coalesce thinking_delta SSE chunks up to this many chars (0 to disable)',
+    )
+    parser.add_argument(
+        '--thinking-coalesce-seconds',
+        type=float,
+        default=float(os.environ.get('THINKING_COALESCE_SECONDS', '5')),
+        help='Flush buffered thinking_delta at least this often in seconds (0 to disable)',
+    )
     parser.add_argument('--api-key', default=os.environ.get('ERGO_API_KEY', ''))
     args = parser.parse_args()
 
@@ -1192,6 +1256,8 @@ def main():
         default_model=args.model_name,
         max_model_len=args.max_model_len,
         max_conc=args.max_conc,
+        thinking_coalesce_chars=args.thinking_coalesce_chars,
+        thinking_coalesce_seconds=args.thinking_coalesce_seconds,
     )
     stop_event = threading.Event()
     _start_status_logger(server.tracker, args.status_interval, stop_event)
@@ -1199,7 +1265,8 @@ def main():
         f'[ergo-proxy] Listening on http://{args.bind_host}:{args.bind_port} '
         f'-> ergofront http://{args.upstream_host}:{args.upstream_port} '
         f'(/v1/messages adapter active, max_model_len={args.max_model_len}, '
-        f'status_interval={args.status_interval:g}s)',
+        f'status_interval={args.status_interval:g}s, '
+        f'thinking_coalesce={args.thinking_coalesce_chars}ch/{args.thinking_coalesce_seconds:g}s)',
         flush=True,
     )
     try:
