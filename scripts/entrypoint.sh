@@ -1,14 +1,66 @@
 #!/usr/bin/env bash
-# Validate before importing SGLang's sitecustomize or allocating GPU memory.
 set -euo pipefail
-NCCL_IB_GID_INDEX=$(python3 -S /opt/llm/deepseek41_config.py)
-export NCCL_IB_GID_INDEX
-echo "DeepSeek V4.1-1017: rank=${NODE_RANK}/${NNODES}, NVMe Engram, RoCEv2 GID=${NCCL_IB_GID_INDEX}"
-# boot.py pipes engine stdout. NCCL's C stdout buffer can be lost when SGLang
-# kills the scheduler after a failure. NCCL_DEBUG_FILE uses line buffering.
-# Keep each launch separate: container PIDs can repeat after recreation.
-nccl_log_dir="${STATE_PATH:-/state}/nccl"
-mkdir -p -m 755 "$nccl_log_dir"
-export NCCL_DEBUG_FILE="${NCCL_DEBUG_FILE:-${nccl_log_dir}/rank${NODE_RANK}-$(date -u +%Y%m%dT%H%M%S%N)-%h-%p.log}"
-echo "NCCL diagnostics: ${NCCL_DEBUG_FILE} (host: .cache/deepseek41-tp4/runtime/state/nccl/)"
-exec python3 -u /opt/dsv41/boot.py run
+cfg=/opt/llm/deepseek41_config.py
+rank=${NODE_RANK:?Set NODE_RANK to 0, 1, 2 or 3}
+[[ $rank =~ ^[0-3]$ ]] || exit 2
+if [[ ${1:-} == pack ]]; then
+    python3 -BS "$cfg" pack
+    out=/packed/rank$rank.dsw
+    if [[ -e $out || -e /packed/provenance-r$rank.json ]]; then
+        python3 -BS "$cfg" verify
+        echo "Rank $rank already packed"
+        exit 0
+    fi
+    python3 -BS /opt/mia/make_hashmap_stdlib.py /checkpoint /packed/engram_hashmap.bin
+    cp /checkpoint/tokenizer.json /packed/tokenizer.json
+    dsw_convert --ckpt /checkpoint --rank "$rank" --out "$out.tmp"
+    dsw_verify --ckpt /checkpoint --file "$out.tmp" --threads 4
+    engram_pack /checkpoint /packed "$rank"
+    dsw_load "$out.tmp" --verify-crc --rank "$rank"
+    mv "$out.tmp" "$out"
+    python3 -BS "$cfg" receipt
+    exit 0
+fi
+
+python3 -BS "$cfg"
+mkdir -p /state/spill
+# Use the same flag generator as start-switchless.sh. Compose owns rank lifecycle.
+source /opt/mia/scripts/common.sh
+FABRIC_MODE=ring
+DERISKED=1
+MODEL_NAME=$SERVED_MODEL_NAME
+CHECKPOINT_DIR=/packed
+WEIGHTS_SUBDIR=packed
+FLEET_FILE=/tmp/fleet.conf
+PORT=$HOST_PORT
+LISTEN_ADDRS="127.0.0.1 $HEAD_NODE_IP"
+CF_MLP_FILE=/opt/mia/cfmlp_cml.bin
+VISION_PORT=18950
+AUTO_DOWNLOAD=0
+load_config
+build_service_env
+read -r -a engine_args <<< "$DSGB10_ENGINE_ARGS"
+read -r -a front_args <<< "$DSGB10_FRONT_ARGS"
+sock=/tmp/dsgb10.sock
+engine=(dsgb10_rank --fleet "$FLEET" --rank "$rank" --mode serve --socket "$sock"
+        --disk-tag ds1214 --keep-gib 4 "${engine_args[@]}")
+if [[ $rank != 0 ]]; then
+    exec "${engine[@]}"
+fi
+if [[ -n ${DS_API_KEY:-} ]]; then
+    (umask 077; printf '%s\n' "$DS_API_KEY" >/tmp/ds-api-key)
+    front_args+=(--api-key-file /tmp/ds-api-key)
+    unset DS_API_KEY
+fi
+"${engine[@]}" &
+engine_pid=$!
+dsfront serve --engine-socket "$sock" --listen "127.0.0.1:$PORT" --listen "$HEAD_NODE_IP:$PORT" \
+    --table-file /state/front.table "${front_args[@]}" &
+front_pid=$!
+stop_children() {
+    kill -TERM "$front_pid" "$engine_pid" 2>/dev/null || true
+    wait || true
+}
+trap stop_children EXIT
+trap 'exit 0' TERM INT
+wait -n "$engine_pid" "$front_pid"

@@ -1,6 +1,10 @@
-# DeepSeek V4.1 Flash 1017 / SGLang on 4 DGX Sparks
+# DeepSeek V4.1 Flash 1214 DERISKED / DGX Spark 4台リング
 
-4台のDGX Sparkを直結リングで構成し、SGLangで `deepseek-v4.1-flash-1017-uncensored` を配信する。APIはheadのポート `8910` の `/v1`。コンテキスト長262,144、KVプール524,288トークン、最大4リクエスト、DSparkブロックサイズ3を使用する。
+[MiaAI-Lab v1.2](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks/tree/69c70358cf9db869623f98299aca9d4e7c4223a4) の `dsgb10_rank` と `dsfront` で [Blackfrost-Research の 1214 DERISKED FP8](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8/tree/aa4197369d1c97db667bf5ae2f0cdd40b8489311) を配信する。上流の `start-switchless.sh` と同じ引数生成を利用し、各台のプロセスは Compose で管理する。コンテナに SSH 鍵は不要。
+
+- 管理 LAN の head と localhost のポート `8910` で OpenAI Chat Completions、Anthropic Messages、`/v1/models`、`/health`、`/metrics` を提供する。Ergo の `/v1/responses` や独自プロキシの機能は含まない。`DS_API_KEY` を空にすると認証なし。設定時は Bearer または `x-api-key` を使う。
+- 上流の TP4 設定は1枠 1,048,576 トークン、16枠。ヘッダーに対する分割計画では各 rank の DSW が 77,719,715,840 バイト（72.38 GiB）。上流の試算ではメイン KV が約14 GiB/台で、別途 Engram キャッシュ、作業領域、OS 等が必要。実機の同時負荷と余裕は切り替え後に検証する。
+- [Mia-AiLab EXL3 2.9bpw](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw) はこの Blackfrost 版を量子化したもの。41 shard の `.trellis`、`.mul1` 等は上流の `engine/weights/plan.cpp` の分割規則に合わない。変換には行列の復元、分割された `wo_a` の結合、FP8/MXFP4 への再量子化、外部 Engram の補完と精度検証が必要。EXL3 を直接使うにはローダーと演算カーネルの移植も必要になる。この構成は量子化元の48 shardを使う。
 
 ## 配線
 
@@ -13,51 +17,62 @@
 
 光ポートはMTU 9000を使う。`.env` の `NCCL_IB_ADDR_RANGE` にRoCE用の /21 を指定し、先頭から8個の /24 に分割する。各rankのf0には、rank順に4・2・6・0番目（0起算）の /24 とその次の /24 を割り当てる。対向のf1も同じ2つのサブネットを使う。ホスト部はrank順に1・3・2・4。
 
-## モデルとEngramの準備
+## ファイルの準備
 
-全台で同じ4台用コードと `.env` を使う。稼働中のホストを切り替えるときは、先に旧ブランチの `.env` を退避する。新規セットアップでは `.env.example` を `.env` にコピーする。各ロールの `*_NODE_IP` に管理インターフェースのIPv4を記入し、vLLMを使う場合は `*_NODE_HOST` に各台の `hostname` と一致するSSH名を記入する。
-
-- 元のチェックポイントは3台と共通。固定revision `c19ca5ca4eaeb79d29fdf08aea8327da95b1116a` の48 shardと設定・tokenizer等を含むディレクトリ一式（約475 GiB）を各台の `MODEL_PATH` に置く。管理LANからのコピーと `./scripts/fetch-model.sh` による取得の両方に対応する。
-- Engramは各台で自分のrankの2ファイルを生成する（合計約47 GiB/台）。TP4は行の分割位置が変わるため、既存3台も新しい `ENGRAM_PATH` に生成する。旧TP3のpackは切り戻し用に保管する。
-- SGLangの固定ベースイメージはFlashInfer MXFP4を使用する。TP=4、EP=2では各rankのexpert幅が1,152になり、128の倍数というカーネル要件を満たす。NCCLには同梱のswitchlessパッチを適用し、対角の2台への直接接続を要求するTree/PATを無効にする。
-
-各台で表のロールを指定する。pack用PythonにはNumPyが必要。以下は新機体の例。
+各台で同じブランチを使う。旧モデルの `.env` は切り替え前に各台で退避し、`.env.example` を基に4台共通の `.env` を作る。`*_NODE_IP` は管理 LAN の IPv4、`NCCL_IB_ADDR_RANGE` は直結用の /21。Ergo の `ROCE_ADDR_RANGE` と `ROCE_GID_INDEX` はここでは `NCCL_IB_ADDR_RANGE` と `NCCL_IB_GID_INDEX` に対応する。後者は空欄で自動検出。上流の要件に従い各台のカーネルに `kho=off`、Docker に NVIDIA Container Toolkit と Compose v2 が必要。
 
 ```bash
-role=worker3
+# 各台で実行。ソースと io_uring 用 seccomp 設定を SHA-256 で照合
 python3 scripts/prepare-deepseek41-tp4.py
-python3 scripts/prepare-deepseek41-tp4.py --pack "$role"
-docker compose --profile "$role" config --quiet
-docker compose --profile "$role" build "$role"
+python3 scripts/test-deepseek41-config.py  # PyYAML が必要
+# モデルを取得する台で実行。旧 .env のまま先行取得するときは --example を追加
+./scripts/fetch-model.sh
 ```
 
-## 配線後の確認と起動
+`MODEL_PATH` に約475 GiB。取得したファイルは10GbE管理 LAN で他の台へコピーできる。配布時は Hugging Face の `.cache/` を除き、各台で `(cd "$MODEL_PATH" && sha256sum -c --ignore-missing SHA256SUMS)` と48 shardの存在を確認する。変換済みファイルだけを置く台では元のチェックポイントは不要。
 
-4辺のIPとMTUを設定したら、各台で対応するロールの検査を実行する。`--network-only` は管理LANと両隣の4経路を確認し、MTU 9000のDF pingとIPv4 RoCEv2 GIDを検査する。通常の検査は重み、ローカルEngram、空きメモリも確認する。
+## ビルドと変換
+
+各ホストの役割を表に合わせる。変換は GPU を使用し、最後の CRC 検証で約72 GiBの重みをロードする。稼働中モデルと同時に実行せず、旧コンテナを停止してから行う。`PACKED_PATH` は今回専用の空ディレクトリから始め、各台に DSW と Engram 約120 GiB、別途イメージ、セッション用の空き容量を確保する。
 
 ```bash
+role=head                         # head / worker1 / worker2 / worker3
+case "$role" in head) rank=0 ;; worker[123]) rank=${role#worker} ;; *) exit 1 ;; esac
 ./scripts/preflight.sh --role "$role" --network-only
-./scripts/preflight.sh --role "$role"
+sudo docker compose --profile "$role" config --quiet
+sudo docker compose --profile "$role" build "$role"
+mkdir -p "$(sed -n 's/^PACKED_PATH=//p' .env)"
+sudo docker compose --profile pack run --rm -e NODE_RANK="$rank" pack
 ```
 
-全台の検査が通ったら、4ホストそれぞれで `docker compose --profile "$role" up -d "$role"` を実行する。rankは他のrankを待ち合わせるため、全台の起動を指示してからheadの準備完了を待つ。headでAPIと短い生成を確認する。
+元の重みを保存できない台の分は、余裕のある台で別の出力先を指定して作成できる。例えば rank 3 の場合は以下を実行し、出力ディレクトリの内容だけを worker3 の `PACKED_PATH` に同期する。worker3 もビルドと preflight は必要。
 
 ```bash
-curl -fsS http://localhost:8910/v1/models
-curl -fsS http://localhost:8910/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"deepseek-v4.1-flash-1017-uncensored","messages":[{"role":"user","content":"19+23? Reply with the number."}],"max_tokens":32,"chat_template_kwargs":{"thinking":false}}'
+mkdir -p ./models/ds1214-stage-r3
+sudo env PACKED_PATH=./models/ds1214-stage-r3 docker compose --profile pack run --rm -e NODE_RANK=3 pack
 ```
 
-切り戻し時はTP4を4台とも停止し、元の3辺の配線・RoCEアドレス、3台ブランチ、退避した各台の `.env` を復元する。旧Engramと旧イメージを指定した3台のComposeで起動する。
+変換では上流の `dsw_convert`、`dsw_verify`、`engram_pack`、`dsw_load --verify-crc` を使用。起動時は DSW の rank・形式・長さ、Engram 2本の範囲、tokenizer、ハッシュマップ、変換記録を照合する。ヘッダー検査だけで全データの完全性は保証できないので、コピー時のチェックサムも照合する。
 
-## vLLM用プロファイル
+## 起動と確認
 
-vLLMを選ぶ場合は、同じrank配置と重みを使う。ローカルファイルの準備は `python3 scripts/prepare-spark-ds41f.py --stage-only`。配線と転送が済んだら各台でオプションを外して再実行し、モデルと実際のGIDを検査する。プロファイルは `.cache/spark-ds41f-1120/config/` に生成される。
+全台の `./scripts/preflight.sh --role "$role"` が成功したら、4台それぞれで以下を実行する。各 rank は相互接続を待つため、head の準備完了を待たず全台の起動を指示する。Compose プロジェクト名は `llm-ds1214`。
 
-| プロファイル | ページサイズ | 設定 |
-| --- | --- | --- |
-| `llm-tp4-4k-1m-x2.local.json` | 4 KiB | 1M×2、2.20 GiB KV/rank。この4台での実行検証は切り替え後 |
-| `llm-tp4-1m.local.json` | 64 KiB + Memory Saver | 上流のTP4 ring sizing、1M、最大32シーケンス |
+```bash
+sudo docker compose --profile "$role" up -d --no-build "$role"
+sudo docker compose --profile "$role" logs -f "$role"
+```
 
-両方とも固定版 `spark-ds41f-1120` の `oneshot-ring4` を使用する。静的な `doctor` には、サイトで除外したGLP関連の2項目とAPI起動引数の差分が表示される。
+画像・動画を使う場合は `.env` の `VISION=1` を設定し、head で配信開始前に `sudo docker compose --profile vision build vision` と `sudo docker compose --profile vision up -d --no-build vision` を実行する。上流のエンコーダーが head の元の重みを読み、`127.0.0.1:18950` で待ち受ける。初期設定はテキストのみ。
+
+head で認証なしの場合の動作確認例。
+
+```bash
+curl -fsS http://127.0.0.1:8910/health
+curl -fsS http://127.0.0.1:8910/v1/models
+curl -fsS http://127.0.0.1:8910/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"DeepSeek-V4.1-Flash-1214-DERISKED-FP8","messages":[{"role":"user","content":"19+23? Reply with the number."}],"max_tokens":32,"chat_template_kwargs":{"thinking":false}}'
+```
+
+停止は各台で `sudo docker compose --profile "$role" stop "$role"`。画像・動画を有効にした場合は head で `sudo docker compose --profile vision stop vision` も実行する。Ergo へ戻すときは全台停止後に元のブランチと各台の退避済み `.env` を復元する。旧モデルの重みと状態は別ディレクトリに残る。

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SGLang streaming speed and pass@1 checks. Stdlib only; outputs raw responses.
+"""DeepSeek streaming speed and pass@1 checks. Stdlib only; outputs raw responses.
 
 Code is saved first. Review it before running --phase grade-code.
 Prefill is a client-side estimate, not a GPU kernel measurement.
@@ -202,7 +202,7 @@ def grade_code(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--url', default='http://127.0.0.1:8910')
-    parser.add_argument('--model', default='deepseek-v4.1-flash-1017-uncensored')
+    parser.add_argument('--model', default='DeepSeek-V4.1-Flash-1214-DERISKED-FP8')
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--phase', choices=['speed','quality','grade-code'], required=True)
     parser.add_argument('--max-tokens', type=int, default=4096)
@@ -235,7 +235,7 @@ def main():
                      phase=args.phase, max_tokens=args.max_tokens, temperature=0,
                      note='Client TTFT includes queuing and first decode. Speculative decoding emits chunks; '
                           'decode tok/s is approximate. Prefill estimates are not GPU-only throughput.'))
-    for route in ['/get_server_info', '/v1/models']:
+    for route in ['/v1/models']:
         try:
             with request(args.url, route) as response:
                 save(args.output_dir/(route.strip('/').replace('/','-')+'.json'), json.load(response))

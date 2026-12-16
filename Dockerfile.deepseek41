@@ -1,67 +1,43 @@
-# Pinned MiaAI-Lab recipe; source preparation: scripts/prepare-deepseek41-tp4.py
-# NCCL is built in the same CUDA/userspace as the serving image. No host library mount.
-FROM lmsysorg/sglang:dev-dsv41@sha256:3dbc313030a6ef2c5d7de8ecf48e9aece722694a82182cb618cc82b588816349 AS nccl-build
+# Context: verified .cache/ds1214-tp4/upstream. No host .env or models in build context.
+# Optional head-only sidecar. BuildKit skips it for the text engine target.
+FROM nvcr.io/nvidia/pytorch:26.07-py3 AS vision
+RUN python3 -m pip install --no-cache-dir --only-binary=:all: av safetensors pillow
+COPY ds41f-4xgx10-switchless/tools/vision/vision_encoder.py /opt/vision_encoder.py
+COPY LICENSE NOTICE CREDITS.md /opt/
+WORKDIR /model
+RUN printf '%s\n' \
+    'a7879f4e2459d35f23f6aa61d6eaa8d287e8a7c501bfe304864237b18ed2efe6  inference/image_processor.py' \
+    '5d49edc196a4ef22384abe76d35a40098cbe1e74b586c8f66a2edff4f076b26c  inference/vision.py' \
+    '2e84f45cf1dac8c7fcbb200e96667d4b913275690668ed496f24c7747207a809  inference/config.json' \
+    'defec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e  model.safetensors.index.json' > /opt/vision.sha256
+ENTRYPOINT ["bash", "-ec", "sha256sum -c /opt/vision.sha256 && exec python3 -B /opt/vision_encoder.py --model /model --host 127.0.0.1 --port 18950 --max-images 50 --max-rows 55000"]
+
+FROM rust:1.90-bookworm AS front
+WORKDIR /src
+COPY ds41f-4xgx10-switchless/frontend/ ./
+RUN cargo build --locked --release -j4
+
+FROM nvidia/cuda:13.0.3-devel-ubuntu24.04 AS engine
 ARG MAX_JOBS=4
-COPY --from=nccl_source . /build/nccl
-COPY --from=local_patches nccl-dual-pci-domain.patch /build/nccl.patch
-COPY --from=local_patches nccl-net-host-register.patch /build/nccl-net-host-register.patch
-RUN cd /build/nccl && patch -p1 < /build/nccl.patch \
- && patch -p1 < /build/nccl-net-host-register.patch \
- && g++ -std=c++11 -O2 -Wall -Wextra -Werror tests/routing_handle/compat.cc -o /build/routing-test \
- && /build/routing-test \
- && make -j${MAX_JOBS} src.build CUDA_HOME=/usr/local/cuda NVCC_GENCODE='-gencode=arch=compute_121,code=sm_121'
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      cmake g++ make libibverbs-dev linux-libc-dev
+WORKDIR /src
+COPY ds41f-4xgx10-switchless/engine/ engine/
+COPY ds41f-4xgx10-switchless/fleet/ fleet/
+RUN cmake -S engine -B build && cmake --build build -j "${MAX_JOBS}" \
+      --target dsgb10_rank dsw_convert dsw_verify dsw_load engram_pack
 
-# Arm64 sibling of the 0xSero pin (lmsysorg/sglang:dev-dsv41, linux/amd64
-# digest sha256:c4ca651192e57e91989b5176c3665148131b9a171e53861dee87f5e57cef25b5).
-# Pinned by digest: the dev-dsv41 tag moves (on 2026-09-24 it pointed at a different SGLang build,
-# da64c5cbb, which one node had pulled while the others ran this one). This is the arm64-capable
-# index every result in docs/ was measured on (image id 37939c26 on arm64). Keep BASE_IMAGE in
-# .env.example / .env.tp4.example / start.sh identical.
-FROM lmsysorg/sglang:dev-dsv41@sha256:3dbc313030a6ef2c5d7de8ecf48e9aece722694a82182cb618cc82b588816349
-WORKDIR /opt/dsv41
-COPY adapter /opt/dsv41/adapter
-RUN g++ -O2 -Wall -Wextra -Werror -std=c++17 -shared -fPIC -pthread \
-    adapter/row_store.cpp -o adapter/librow_store.so
-COPY runtime/flash_mla_sm120.py /sgl-workspace/sglang/python/sglang/kernels/ops/attention/flash_mla_sm120.py
-# Tolerate the DeepSeek image placeholder token in message text. Upstream raises there,
-# which turns any transcript carrying the token into a self-sustaining HTTP 500 loop on
-# the Anthropic endpoint. Idempotent, and it fails the build if the base image's
-# encoding_dsv41.py no longer matches the anchor.
-COPY runtime/patch_encoding_dsv41.py /opt/dsv41/runtime/patch_encoding_dsv41.py
-RUN python3 /opt/dsv41/runtime/patch_encoding_dsv41.py
-COPY boot.py /opt/dsv41/boot.py
-COPY scripts /opt/dsv41/scripts
-COPY tests /opt/dsv41/tests
-COPY benchmarks /opt/dsv41/benchmarks
-RUN PYTHONPATH=/opt/dsv41/adapter python3 /opt/dsv41/tests/test_thinking_alias.py \
- && PYTHONPATH=/opt/dsv41/adapter python3 /opt/dsv41/tests/test_max_new_tokens.py \
- && PYTHONPATH=/opt/dsv41/adapter python3 /opt/dsv41/tests/test_loop_abort.py \
- && PYTHONPATH=/opt/dsv41/adapter python3 /opt/dsv41/tests/test_history_repair.py \
- && PYTHONPATH=/opt/dsv41/adapter python3 /opt/dsv41/tests/test_wo_a_w8.py \
- && PYTHONPATH=/opt/dsv41/adapter python3 /opt/dsv41/tests/test_draft_head_fp8.py \
- && PYTHONPATH=/opt/dsv41/adapter python3 /opt/dsv41/tests/test_draft_tau.py \
- && PYTHONPATH=/opt/dsv41/adapter python3 /opt/dsv41/tests/test_folded_fence.py \
- && PYTHONPATH=/opt/dsv41/adapter python3 /opt/dsv41/tests/test_autotune_keep.py
-ENV PYTHONPATH=/opt/dsv41/adapter \
-    MODEL_PATH=/models/DeepSeek-V4.1-Flash \
-    STATE_PATH=/state OFFLOAD_MODE=nvme DSV41_CACHE_GIB=16
-EXPOSE 8888
-# -S: skip site (the adapter's sitecustomize imports the engine, which takes >10 s on a
-# busy head and marked the container unhealthy during long prefills); health needs stdlib only.
-HEALTHCHECK --interval=30s --timeout=30s --start-period=30m --retries=3 \
-    CMD ["python3", "-S", "/opt/dsv41/boot.py", "health"]
-ENTRYPOINT ["python3", "-u", "/opt/dsv41/boot.py"]
-CMD ["run"]
-
-# llm-container: bind the boot receipt/downloader to the selected uncensored model.
-COPY --from=local_patches source-lock.json /opt/llm/source-lock.json
-COPY --from=local_patches patch-boot.py /opt/llm/patch-boot.py
-RUN python3 -S /opt/llm/patch-boot.py
-# Replace the pip NCCL in place. Loading two different NCCL libraries breaks DeepEP.
-COPY --from=nccl-build /build/nccl/build/lib/libnccl.so.2.30.7 /tmp/libnccl.so.2.30.7
-COPY --from=local_patches install-nccl.py /opt/llm/install-nccl.py
-RUN python3 /opt/llm/install-nccl.py
-COPY --from=nccl_source LICENSE.txt ThirdPartyNotices.txt /opt/llm/nccl-licenses/
-COPY --from=local_patches LICENSE.sparkring /opt/llm/nccl-licenses/
-COPY LICENSE LICENSE.sglang LICENSE.upstream-MIT /opt/llm/recipe-licenses/
-ENV DSV41_CACHE_GIB=0
+FROM nvidia/cuda:13.0.3-runtime-ubuntu24.04@sha256:76f46f3e649824ebd3685d3d86c42b0ea62af04f59242f419f56cd5804a72efb AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      curl ibverbs-providers libibverbs1 python3 && rm -rf /var/lib/apt/lists/*
+COPY --from=engine /src/build/server/dsgb10_rank /src/build/weights/dsw_convert \
+     /src/build/weights/dsw_verify /src/build/weights/dsw_load /src/build/engram/engram_pack /usr/local/bin/
+COPY --from=front /src/target/release/dsfront /usr/local/bin/
+WORKDIR /opt/mia
+COPY LICENSE NOTICE CREDITS.md ./
+COPY scripts/common.sh scripts/config.sh scripts/
+COPY ds41f-4xgx10-switchless/engine/engram/py/make_hashmap_stdlib.py ./
+COPY ds41f-4xgx10-switchless/tools/stack4/cfmlp_cml.bin ./
+COPY --from=local_patches source-lock.json /opt/llm/
+COPY --from=local_scripts deepseek41_config.py entrypoint.sh /opt/llm/
+ENTRYPOINT ["bash", "/opt/llm/entrypoint.sh"]

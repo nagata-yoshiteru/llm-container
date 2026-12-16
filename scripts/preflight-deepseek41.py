@@ -7,7 +7,7 @@ import socket
 import subprocess
 import sys
 
-from deepseek41_config import ROOT, ROLES, HOST_OCTET, fabric_subnets, ring_links, read_env, check_settings, check_model, check_packed, gid_index
+from deepseek41_config import ROOT, ROLES, HOST_OCTET, fabric_subnets, ring_links, read_env, check_settings, check_packed, rank_gid
 
 
 def run(*args):
@@ -33,6 +33,8 @@ def main():
             return None
 
     check('settings', lambda: check_settings(env))
+    if errors:
+        return 1
     print(f'host: {socket.gethostname()}')
     check('GPU', lambda: run('nvidia-smi', '--query-gpu=name,driver_version', '--format=csv,noheader').strip())
     addresses = json.loads(run('ip', '-j', '-4', 'addr', 'show'))
@@ -63,12 +65,26 @@ def main():
             run('ping', '-M', 'do', '-c', '1', '-W', '2', '-s', '8972', '-I', interface, peer_ip)
             return f'{peer_ip}, 9000-byte DF ping'
         check(interface, link)
-    check('RoCEv2 GID', lambda: gid_index(env['IB_HCA_NAME'], env.get('NCCL_IB_GID_INDEX', '')))
+    check('RoCEv2 GID', lambda: rank_gid(env, rank))
     if not args.network_only:
-        config = check('checkpoint (48 shards)', lambda: check_model(ROOT / env['MODEL_PATH']) and 'complete')
-        if config:
-            cfg = json.loads((ROOT / env['MODEL_PATH'] / 'config.json').read_text())
-            check('local Engram pack', lambda: check_packed(ROOT / env['ENGRAM_PATH'], cfg, rank))
+        check('local DSW, Engram and tokenizer', lambda: check_packed(ROOT / env['PACKED_PATH'], rank))
+
+        def seccomp():
+            import hashlib
+            from deepseek41_config import LOCK
+            path = ROOT / '.cache/ds1214-tp4/seccomp-io-uring.json'
+            if hashlib.sha256(path.read_bytes()).hexdigest() != LOCK['seccomp']['sha256']:
+                raise ValueError('Unexpected seccomp profile')
+        check('io_uring profile', seccomp)
+
+        def kernel():
+            if 'kho=off' not in Path('/proc/cmdline').read_text().split():
+                raise ValueError('Upstream requires kho=off in /proc/cmdline')
+            disabled = Path('/proc/sys/kernel/io_uring_disabled')
+            if disabled.exists() and disabled.read_text().strip() != '0':
+                raise ValueError('io_uring restricted on this host')
+        check('kernel', kernel)
+
         def memory():
             mem = dict(line.split(':', 1) for line in Path('/proc/meminfo').read_text().splitlines())
             available = int(mem['MemAvailable'].split()[0]) / 1024**2
