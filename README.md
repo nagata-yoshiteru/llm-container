@@ -19,7 +19,7 @@
 
 ## ファイルの準備
 
-各台で同じブランチを使う。旧モデルの `.env` は切り替え前に各台で退避し、`.env.example` を基に4台共通の `.env` を作る。`*_NODE_IP` は管理 LAN の IPv4、`NCCL_IB_ADDR_RANGE` は直結用の /21。Ergo の `ROCE_ADDR_RANGE` と `ROCE_GID_INDEX` はここでは `NCCL_IB_ADDR_RANGE` と `NCCL_IB_GID_INDEX` に対応する。後者は空欄で自動検出。上流の要件に従い各台のカーネルに `kho=off`、Docker に NVIDIA Container Toolkit と Compose v2 が必要。
+各台で同じブランチを使う。旧モデルの `.env` は切り替え前に各台で退避し、`.env.example` を基に4台共通の `.env` を作る。`*_NODE_IP` は管理 LAN の IPv4、`NCCL_IB_ADDR_RANGE` は直結用の /21。Ergo の `ROCE_ADDR_RANGE` と `ROCE_GID_INDEX` はここでは `NCCL_IB_ADDR_RANGE` と `NCCL_IB_GID_INDEX` に対応する。後者は空欄で自動検出。各台で KHO を無効にする。上流が使う `kho=off` の明示指定に加え、起動引数に指定がなく実行中のカーネル構成で既定無効と確認できる場合も許容する。Docker には NVIDIA Container Toolkit と Compose v2 が必要。
 
 ```bash
 # 各台で実行。ソースと io_uring 用 seccomp 設定を SHA-256 で照合

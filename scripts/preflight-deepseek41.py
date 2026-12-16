@@ -2,6 +2,7 @@
 """Read-only preflight. No Docker, sudo, SSH, GPU allocation or network changes."""
 import argparse
 import json
+import platform
 from pathlib import Path
 import socket
 import subprocess
@@ -12,6 +13,22 @@ from deepseek41_config import ROOT, ROLES, HOST_OCTET, fabric_subnets, ring_link
 
 def run(*args):
     return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT, timeout=10)
+
+
+def check_kho(cmdline, kernel_config):
+    # Linux initializes kho_enable from CONFIG_KEXEC_HANDOVER_ENABLE_DEFAULT.
+    # An explicit early boot parameter takes precedence over that default.
+    args = [arg for arg in cmdline.split() if arg == 'kho' or arg.startswith('kho=')]
+    if args:
+        if args[-1].lower() in ('kho=off', 'kho=0', 'kho=no', 'kho=n'):
+            return 'KHO disabled by boot argument'
+        raise ValueError('KHO must be off; check /proc/cmdline')
+    if kernel_config.is_file():
+        flags = kernel_config.read_text().splitlines()
+        if ('# CONFIG_KEXEC_HANDOVER_ENABLE_DEFAULT is not set' in flags or
+                '# CONFIG_KEXEC_HANDOVER is not set' in flags):
+            return 'KHO disabled by kernel default'
+    raise ValueError('Cannot confirm KHO is disabled; check boot settings (kho=off)')
 
 
 def main():
@@ -78,11 +95,11 @@ def main():
         check('io_uring profile', seccomp)
 
         def kernel():
-            if 'kho=off' not in Path('/proc/cmdline').read_text().split():
-                raise ValueError('Upstream requires kho=off in /proc/cmdline')
+            status = check_kho(Path('/proc/cmdline').read_text(), Path('/boot') / f'config-{platform.release()}')
             disabled = Path('/proc/sys/kernel/io_uring_disabled')
             if disabled.exists() and disabled.read_text().strip() != '0':
                 raise ValueError('io_uring restricted on this host')
+            return status
         check('kernel', kernel)
 
         def memory():

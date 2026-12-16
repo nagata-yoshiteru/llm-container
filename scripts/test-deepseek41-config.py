@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import runpy
 import struct
 import subprocess
 import tempfile
@@ -157,6 +158,22 @@ class Configuration(unittest.TestCase):
                 handle.truncate(size - 1)
             with self.assertRaisesRegex(ValueError, 'Incomplete DSW'):
                 check_packed(root, 3)
+
+    def test_kernel_default_and_explicit_kho(self):
+        check_kho = runpy.run_path(str(ROOT / 'scripts/preflight-deepseek41.py'))['check_kho']
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / 'config'
+            check_kho('quiet kho=off', config)
+            with self.assertRaises(ValueError):
+                check_kho('quiet', config)
+            config.write_text('# CONFIG_KEXEC_HANDOVER_ENABLE_DEFAULT is not set\n')
+            check_kho('quiet', config)
+            with self.assertRaises(ValueError):
+                check_kho('quiet kho=on', config)
+            config.write_text('CONFIG_KEXEC_HANDOVER_ENABLE_DEFAULT=y\n')
+            with self.assertRaises(ValueError):
+                check_kho('quiet', config)
+            check_kho('quiet kho=off', config)
 
     def test_gid_discovery_and_bad_override(self):
         with tempfile.TemporaryDirectory() as tmp:
