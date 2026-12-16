@@ -3,7 +3,7 @@
 [MiaAI-Lab v1.2](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks/tree/69c70358cf9db869623f98299aca9d4e7c4223a4) の `dsgb10_rank` と `dsfront` で [Blackfrost-Research の 1214 DERISKED FP8](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8/tree/aa4197369d1c97db667bf5ae2f0cdd40b8489311) を配信する。上流の `start-switchless.sh` と同じ引数生成を利用し、各台のプロセスは Compose で管理する。コンテナに SSH 鍵は不要。
 
 - 管理 LAN の head と localhost のポート `8910` で OpenAI Chat Completions、Anthropic Messages、`/v1/models`、`/health`、`/metrics` を提供する。Ergo の `/v1/responses` や独自プロキシの機能は含まない。`DS_API_KEY` を空にすると認証なし。設定時は Bearer または `x-api-key` を使う。
-- 上流の TP4 設定は1枠 1,048,576 トークン、16枠。ヘッダーに対する分割計画では各 rank の DSW が 77,719,715,840 バイト（72.38 GiB）。上流の試算ではメイン KV が約14 GiB/台で、別途 Engram キャッシュ、作業領域、OS 等が必要。実機の同時負荷と余裕は切り替え後に検証する。
+- このリポジトリの既定値は `SLOTS=8`、`BIG_SLOTS=8` で、全8枠がそれぞれ 1,048,576 トークンに対応する。各 rank の DSW は 77,719,715,840 バイト（72.38 GiB）。実行用 KV は約7 GiB/台で、上流の16枠設定より約7 GiB/台少ない。セッションキャッシュの容量は起動時に4台の空きメモリから自動で決まる。
 - [Mia-AiLab EXL3 2.9bpw](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw) はこの Blackfrost 版を量子化したもの。41 shard の `.trellis`、`.mul1` 等は上流の `engine/weights/plan.cpp` の分割規則に合わない。変換には行列の復元、分割された `wo_a` の結合、FP8/MXFP4 への再量子化、外部 Engram の補完と精度検証が必要。EXL3 を直接使うにはローダーと演算カーネルの移植も必要になる。この構成は量子化元の48 shardを使う。
 
 ## 配線

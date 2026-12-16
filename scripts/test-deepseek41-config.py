@@ -112,7 +112,8 @@ class Configuration(unittest.TestCase):
         self.assertIn('--model-name\n' + self.env['SERVED_MODEL_NAME'], cmd)
         self.assertIn('--tokenizer\n/packed/tokenizer.json', cmd)
         self.assertIn('--max-ctx\n1048576', cmd)
-        self.assertIn('--slots\n16', cmd)
+        self.assertIn('--slots\n8\n', cmd)
+        self.assertIn('--big-slots\n8\n', cmd)
 
     def test_reject_truncated_safetensors_and_foreign_config(self):
         with tempfile.TemporaryDirectory() as tmp:
