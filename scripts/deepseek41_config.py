@@ -5,6 +5,7 @@ import json
 import os
 import re
 from pathlib import Path
+import socket
 import struct
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -104,7 +105,56 @@ def check_settings(env):
             raise ValueError(f'{key} must be 0 or 1')
     if env['VISION'] == '1' and int(env['HOST_PORT']) == 18950:
         raise ValueError('Port 18950 is reserved for the vision encoder')
+    for id_key in ('DS_UID', 'DS_GID'):
+        raw_id = env.get(id_key, '').strip()
+        if raw_id:
+            val = int(raw_id)
+            if not 1000 <= val <= 65533:
+                raise ValueError(f'{id_key} must be a dedicated non-root ID in 1000..65533')
+    for iface in _split_csv(env.get('LISTEN_IFACES', '')):
+        if not re.fullmatch(r'[a-zA-Z0-9_.-]{1,15}', iface):
+            raise ValueError(f'LISTEN_IFACES: invalid interface name: {iface}')
+    for raw_ip in _split_csv(env.get('EXTRA_LISTEN_IPS', '')):
+        ip = ipaddress.IPv4Address(raw_ip)
+        if ip.is_unspecified:
+            raise ValueError('EXTRA_LISTEN_IPS cannot contain 0.0.0.0 (dsfront refuses unspecified addresses)')
     fleet(env, env.get('NCCL_IB_GID_INDEX') or '0')
+
+
+def _split_csv(value):
+    return [item.strip() for item in value.split(',') if item.strip()]
+
+
+def iface_ipv4(iface):
+    """Resolve the IPv4 address bound to a Linux network interface using stdlib ioctl."""
+    import fcntl
+    SIOCGIFADDR = 0x8915
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        req = struct.pack('256s', iface.encode('ascii')[:15])
+        try:
+            res = fcntl.ioctl(sock.fileno(), SIOCGIFADDR, req)
+        except OSError as exc:
+            raise ValueError(f'Cannot resolve IPv4 address for interface {iface!r}: {exc}') from exc
+    return socket.inet_ntoa(res[20:24])
+
+
+def listen_addrs(env, resolver=iface_ipv4):
+    """Return deduplicated IP:PORT listen addresses for dsfront (loopback, HEAD_NODE_IP, plus extras)."""
+    port = int(env['HOST_PORT'])
+    ips = ['127.0.0.1', str(ipaddress.IPv4Address(env['HEAD_NODE_IP']))]
+    for iface in _split_csv(env.get('LISTEN_IFACES', '')):
+        ip = str(ipaddress.IPv4Address(resolver(iface)))
+        if ip == '0.0.0.0':
+            raise ValueError(f'Interface {iface!r} resolved to unspecified address 0.0.0.0')
+        if ip not in ips:
+            ips.append(ip)
+    for raw_ip in _split_csv(env.get('EXTRA_LISTEN_IPS', '')):
+        ip = str(ipaddress.IPv4Address(raw_ip))
+        if ip == '0.0.0.0':
+            raise ValueError('EXTRA_LISTEN_IPS cannot contain 0.0.0.0')
+        if ip not in ips:
+            ips.append(ip)
+    return [f'{ip}:{port}' for ip in ips]
 
 
 def check_hash(path, key):
@@ -229,6 +279,10 @@ def main():
     import sys
     env = os.environ
     check_settings(env)
+    if sys.argv[1:] == ['listen-addrs']:
+        for addr in listen_addrs(env):
+            print(addr)
+        return
     rank = int(env['NODE_RANK'])
     if rank not in range(TP_SIZE):
         raise ValueError('Invalid rank')

@@ -14,7 +14,7 @@ from unittest.mock import patch
 import yaml
 
 from deepseek41_config import (ROOT, LOCK, ROLES, ring_links, read_env, check_settings,
-                               header, check_model, check_packed, gid_index, fleet)
+                               header, check_model, check_packed, gid_index, fleet, listen_addrs)
 
 
 class Configuration(unittest.TestCase):
@@ -37,6 +37,7 @@ class Configuration(unittest.TestCase):
                    for k, v in raw.items()}
             check_settings(env)
             self.assertEqual(service['network_mode'], 'host')
+            self.assertEqual(service['user'], '${DS_UID:-61234}:${DS_GID:-61234}')
             self.assertTrue(service['volumes'][0]['read_only'])
             self.assertEqual(service['volumes'][0]['target'], '/packed')
             self.assertFalse(service['volumes'][0]['bind']['create_host_path'])
@@ -87,7 +88,9 @@ class Configuration(unittest.TestCase):
                            ('MODEL_REVISION', 'main'), ('NNODES', '3'), ('TP_SIZE', '2'),
                            ('NCCL_IB_ADDR_RANGE', '192.168.0.0/24'), ('NCCL_IB_GID_INDEX', '300'),
                            ('WORKER2_NODE_IP', self.env['HEAD_NODE_IP']), ('HOST_PORT', '0'),
-                           ('IB_HCA_NAME', 'a,b,c,c'), ('BIG_SLOTS', '17'), ('SLOTS', '2')]:
+                           ('IB_HCA_NAME', 'a,b,c,c'), ('BIG_SLOTS', '17'), ('SLOTS', '2'),
+                           ('DS_UID', '0'), ('DS_GID', '0'),
+                           ('LISTEN_IFACES', 'bad iface'), ('EXTRA_LISTEN_IPS', '0.0.0.0')]:
             with self.subTest(key=key), self.assertRaises(ValueError):
                 check_settings(dict(self.env, **{key: value}))
 
@@ -197,6 +200,30 @@ class Configuration(unittest.TestCase):
             (root / 'roce1/ports/1/state').write_text('2: INIT')
             with self.assertRaises(ValueError):
                 gid_index('roce0,roce1', sysfs=root)
+
+    def test_listen_addrs_and_deduplication(self):
+        env = dict(self.env, LISTEN_IFACES='tailscale0', EXTRA_LISTEN_IPS='10.0.0.1,100.64.0.9')
+        addrs = listen_addrs(env, resolver=lambda iface: {'tailscale0': '100.64.0.5'}[iface])
+        self.assertEqual(addrs, [
+            '127.0.0.1:8910',
+            '10.0.0.1:8910',
+            '100.64.0.5:8910',
+            '100.64.0.9:8910',
+        ])
+        with self.assertRaises(ValueError):
+            listen_addrs(dict(self.env, EXTRA_LISTEN_IPS='0.0.0.0'))
+
+    def test_egress_firewall_render_contract(self):
+        out = subprocess.check_output(['bash', 'scripts/egress-firewall.sh', 'render'], cwd=ROOT, text=True)
+        uid = self.env.get('DS_UID', '61234')
+        self.assertIn('table inet llm_ds1214_egress', out)
+        self.assertIn(f'meta skuid != {uid} accept', out)
+        self.assertIn('oifname "lo" accept', out)
+        for iface in self.env['ROCE_IF_NAME'].split(','):
+            self.assertIn(f'"{iface.strip()}"', out)
+        self.assertIn('ct state established,related accept', out)
+        self.assertIn('counter drop', out)
+        self.assertIsNone(re.search(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', out))
 
 
 if __name__ == '__main__':

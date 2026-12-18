@@ -52,9 +52,14 @@ if [[ -n ${DS_API_KEY:-} ]]; then
     front_args+=(--api-key-file /tmp/ds-api-key)
     unset DS_API_KEY
 fi
+listen_args=()
+while IFS= read -r addr; do
+    [[ -n $addr ]] && listen_args+=(--listen "$addr")
+done < <(python3 -BS "$cfg" listen-addrs)
+echo "dsfront listening on: ${listen_args[*]}"
 "${engine[@]}" &
 engine_pid=$!
-dsfront serve --engine-socket "$sock" --listen "127.0.0.1:$PORT" --listen "$HEAD_NODE_IP:$PORT" \
+dsfront serve --engine-socket "$sock" "${listen_args[@]}" \
     --table-file /state/front.table "${front_args[@]}" &
 front_pid=$!
 stop_children() {

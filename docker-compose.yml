@@ -20,6 +20,9 @@ x-env: &env
   BIG_SLOTS: ${BIG_SLOTS:?}
   THINKING: ${THINKING:?}
   VISION: ${VISION:-0}
+  LISTEN_IFACES: ${LISTEN_IFACES:-}
+  EXTRA_LISTEN_IPS: ${EXTRA_LISTEN_IPS:-}
+  HOME: /state
 
 x-image: &image
   image: ${DS_IMAGE:?Prepare .env for DeepSeek 1214 first}
@@ -43,6 +46,7 @@ x-image: &image
 
 x-rank: &rank
   <<: *image
+  user: "${DS_UID:-61234}:${DS_GID:-61234}"
   network_mode: host
   ipc: host
   cap_add: [IPC_LOCK]
@@ -60,6 +64,8 @@ x-rank: &rank
         create_host_path: false
     - ./.cache/ds1214-tp4/runtime:/state
     - /sys/class/infiniband:/sys/class/infiniband:ro
+    - ./scripts/entrypoint.sh:/opt/llm/entrypoint.sh:ro
+    - ./scripts/deepseek41_config.py:/opt/llm/deepseek41_config.py:ro
 
 services:
   vision:

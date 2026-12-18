@@ -2,7 +2,7 @@
 
 [MiaAI-Lab v1.2](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks/tree/69c70358cf9db869623f98299aca9d4e7c4223a4) の `dsgb10_rank` と `dsfront` で [Blackfrost-Research の 1214 DERISKED FP8](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8/tree/aa4197369d1c97db667bf5ae2f0cdd40b8489311) を配信する。上流の `start-switchless.sh` と同じ引数生成を利用し、各台のプロセスは Compose で管理する。コンテナに SSH 鍵は不要。
 
-- 管理 LAN の head と localhost のポート `8910` で OpenAI Chat Completions、Anthropic Messages、`/v1/models`、`/health`、`/metrics` を提供する。Ergo の `/v1/responses` や独自プロキシの機能は含まない。`DS_API_KEY` を空にすると認証なし。設定時は Bearer または `x-api-key` を使う。
+- 管理 LAN の head と localhost のポート `8910` で OpenAI Chat Completions、Anthropic Messages、`/v1/models`、`/health`、`/metrics` を提供する（`dsfront` は仕様上ワイルドカードアドレスへのバインドを拒否するため、Tailscale 等ほかのインターフェース経由でも API を受ける場合は `.env` に `LISTEN_IFACES=tailscale0` または `EXTRA_LISTEN_IPS` を指定する）。Ergo の `/v1/responses` や独自プロキシの機能は含まない。`DS_API_KEY` を空にすると認証なし。設定時は Bearer または `x-api-key` を使う。
 - このリポジトリの既定値は `SLOTS=8`、`BIG_SLOTS=8` で、全8枠がそれぞれ 1,048,576 トークンに対応する。各 rank の DSW は 77,719,715,840 バイト（72.38 GiB）。実行用 KV は約7 GiB/台で、上流の16枠設定より約7 GiB/台少ない。セッションキャッシュの容量は起動時に4台の空きメモリから自動で決まる。
 - [Mia-AiLab EXL3 2.9bpw](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw) はこの Blackfrost 版を量子化したもの。41 shard の `.trellis`、`.mul1` 等は上流の `engine/weights/plan.cpp` の分割規則に合わない。変換には行列の復元、分割された `wo_a` の結合、FP8/MXFP4 への再量子化、外部 Engram の補完と精度検証が必要。EXL3 を直接使うにはローダーと演算カーネルの移植も必要になる。この構成は量子化元の48 shardを使う。
 
@@ -76,3 +76,19 @@ curl -fsS http://127.0.0.1:8910/v1/chat/completions \
 ```
 
 停止は各台で `sudo docker compose --profile "$role" stop "$role"`。画像・動画を有効にした場合は head で `sudo docker compose --profile vision stop vision` も実行する。Ergo へ戻すときは全台停止後に元のブランチと各台の退避済み `.env` を復元する。旧モデルの重みと状態は別ディレクトリに残る。
+
+## 外向き通信の制限（egress 隔離）
+
+各 rank コンテナは専用非 root UID（既定 `DS_UID=61234`, `DS_GID=61234`）で起動する。各ホストで `scripts/egress-firewall.sh` を適用すると、この UID からの外向きパケットを次の 3 つだけに制限し、新規アウトバウンド接続や DNS 問い合わせをカーネル側（`nftables`）で遮断・カウントする。
+
+1. ループバック（`lo`：ヘルスチェック・任意構成の head ローカル vision エンコーダー）
+2. 4 本の直結光ポート（`ROCE_IF_NAME`：RoCEv2 RDMA とリング初期化 TCP）
+3. 受信済み API リクエストへの返信パケットのみ（`ct state established,related`）
+
+```bash
+./scripts/egress-firewall.sh render        # 適用される nftables ルールを確認（sudo 不要）
+sudo ./scripts/egress-firewall.sh apply    # 権限整備（runtime / packed / scripts）+ nftables 適用
+sudo ./scripts/egress-firewall.sh status   # 適用ルールとドロップカウンタ確認
+```
+
+ホスト再起動後も維持する場合は `./scripts/egress-firewall.sh render` の出力を `/etc/nftables.conf` へ含めるか、起動時に `apply` を実行する。解除は `sudo ./scripts/egress-firewall.sh remove`。
