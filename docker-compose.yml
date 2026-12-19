@@ -27,7 +27,7 @@ x-env: &env
 x-image: &image
   image: ${DS_IMAGE:?Prepare .env for DeepSeek 1214 first}
   build:
-    context: ./.cache/ds1214-tp4/upstream-b338f887
+    context: ./.cache/ds1214-tp4/upstream-b338f887-pr40-8c754d6b
     dockerfile: ../../../Dockerfile.deepseek41
     additional_contexts:
       local_patches: ./patches/deepseek41

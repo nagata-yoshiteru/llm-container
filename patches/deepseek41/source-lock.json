@@ -5,6 +5,12 @@
     "sha256": "5bd1aceb1abfe1034d7fd690183e4af2f09e49b6134f0dd48d82b2a890c834b8"
   },
   "source_tree_sha256": "f7339eeda7165cd8faed80c972caefa9f560e16afd0d6f34d3474aa0c739b581",
+  "dmr_patch": {
+    "pull_request": 40,
+    "revision": "8c754d6bf7366a69de77033fe6a916d917a5bc75",
+    "sha256": "6ac7bb710b0e50e6a9fed1efa456cfb2236ae34dc142a8af6ed86a425b812e3e",
+    "tree_sha256": "27b893790a27754048a440cb3745c36c11914d74b7117c287e1961cf5f3d7c24"
+  },
   "compatible_pack_recipes": [
     {
       "repository": "MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks",

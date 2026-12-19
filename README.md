@@ -14,7 +14,7 @@
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y git python3 python3-venv python3-yaml nftables iproute2 iputils-ping rsync curl nano
+sudo apt-get install -y git patch python3 python3-venv python3-yaml nftables iproute2 iputils-ping rsync curl nano
 mkdir -p ~/repos
 cd ~/repos
 git clone --single-branch --branch DGX-Spark-4-RING/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8 \
@@ -65,6 +65,8 @@ nano .env
 画像・動画を使う場合は、この段階で全台の `.env` に `VISION=1` を設定する。
 
 全台の配線とアドレス設定が済んだら、各台で次を実行する。準備スクリプトは v1.6 のソースと io_uring 用 seccomp プロファイルを取得し、SHA-256 を照合する。
+
+エンジンには同梱の [Direct-MR 修正 PR #40](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks/pull/40)（`8c754d6b`、#37 と #38 を含む）を適用する。パッチと適用後のソース全体も SHA-256 で検証する。`DSGB10_PF_W2_DMR` は未設定のまま、既定の有効状態で使う。
 
 ```bash
 python3 scripts/prepare-deepseek41-tp4.py

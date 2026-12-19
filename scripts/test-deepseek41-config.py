@@ -28,13 +28,17 @@ class Configuration(unittest.TestCase):
     def test_profiles_and_runtime_contract(self):
         compose = yaml.safe_load((ROOT / 'docker-compose.yml').read_text())
         rev = LOCK['recipe']['revision'][:8]
-        self.assertEqual(self.env['DS_IMAGE'], f'llm-dsgb10:1214-{rev}')
-        for service in compose['services'].values():
-            self.assertEqual(service['build']['context'], f'./.cache/ds1214-tp4/upstream-{rev}')
+        pin = LOCK['dmr_patch']
+        tag = f"{rev}-pr{pin['pull_request']}-{pin['revision'][:8]}"
+        self.assertEqual(self.env['DS_IMAGE'], f'llm-dsgb10:1214-{tag}')
+        for name, service in compose['services'].items():
+            context = rev if name == 'vision' else tag
+            self.assertEqual(service['build']['context'], f'./.cache/ds1214-tp4/upstream-{context}')
         for rank, role in enumerate(ROLES):
             service = compose['services'][role]
             self.assertEqual(service['profiles'], [role])
             raw = service['environment']
+            self.assertNotIn('DSGB10_PF_W2_DMR', raw)
             self.assertEqual(raw['NODE_RANK'], str(rank))
             self.assertEqual('DS_API_KEY' in raw, rank == 0)
             env = {k: re.sub(r'\$\{(\w+)(?::[?-].*?)?\}', lambda x: self.env[x[1]], v)
@@ -112,6 +116,42 @@ class Configuration(unittest.TestCase):
             source.with_suffix('.json').write_text(json.dumps(receipt))
             with self.assertRaisesRegex(ValueError, 'modified source'):
                 prep['stage_source'](source, LOCK['recipe'], LOCK['source_tree_sha256'])
+
+    def test_dmr_patch_pin(self):
+        pin = LOCK['dmr_patch']
+        diff = ROOT / 'patches/deepseek41' / f"dmr-pr{pin['pull_request']}.patch"
+        self.assertEqual(hashlib.sha256(diff.read_bytes()).hexdigest(), pin['sha256'])
+
+    def test_dmr_staging(self):
+        prep = runpy.run_path(str(ROOT / 'scripts/prepare-deepseek41-tp4.py'))
+        stage = prep['stage_dmr']
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'upstream'
+            source.mkdir()
+            (source / 'file').write_text('base\n')
+            diff = root / 'dmr-pr40.patch'
+            diff.write_bytes(b'--- a/file\n+++ b/file\n@@ -1 +1 @@\n-base\n+patched\n')
+            pin = dict(LOCK['dmr_patch'], sha256=hashlib.sha256(diff.read_bytes()).hexdigest(),
+                       tree_sha256=hashlib.sha256(b'file\0patched\n').hexdigest())
+            with self.assertRaisesRegex(ValueError, 'patched source checksum'):
+                stage(source, dict(pin, tree_sha256='0'*64), root)
+            dest = stage(source, pin, root)
+            self.assertEqual((source / 'file').read_text(), 'base\n')
+            self.assertEqual((dest / 'file').read_text(), 'patched\n')
+            self.assertEqual(stage(source, pin, root), dest)
+            # A symlink could match the pinned bytes while leaving the build context.
+            (dest / 'file').rename(root / 'outside')
+            (dest / 'file').symlink_to(root / 'outside')
+            with self.assertRaisesRegex(ValueError, 'unexpected symlink'):
+                stage(source, pin, root)
+            (dest / 'file').unlink()
+            (dest / 'file').write_text('changed\n')
+            with self.assertRaisesRegex(ValueError, 'modified patched source'):
+                stage(source, pin, root)
+            diff.write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'patch checksum'):
+                stage(source, pin, root)
 
     def test_pinned_recipe_arguments(self):
         source = ROOT / '.cache/ds1214-tp4' / ("upstream-" + LOCK['recipe']['revision'][:8])

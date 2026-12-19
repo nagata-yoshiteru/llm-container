@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import tarfile
 import tempfile
 from urllib.request import urlopen
@@ -17,6 +18,8 @@ CACHE = ROOT / '.cache/ds1214-tp4'
 def tree_hash(root):
     digest = hashlib.sha256()
     for path in sorted(root.rglob('*')):
+        if path.is_symlink():
+            raise ValueError(f'{path}: unexpected symlink in build source')
         if '__pycache__' in path.parts or not path.is_file():
             continue
         digest.update(str(path.relative_to(root)).encode() + b'\0')
@@ -58,6 +61,29 @@ def stage_source(destination, pin, expected_tree):
             shutil.rmtree(temp)
 
 
+def stage_dmr(source, pin, patches):
+    """Keep the base recipe intact for vision and verify the patched engine separately."""
+    tag = f"pr{pin['pull_request']}-{pin['revision'][:8]}"
+    destination = source.with_name(f'{source.name}-{tag}')
+    diff = (patches / f"dmr-pr{pin['pull_request']}.patch").read_bytes()
+    if hashlib.sha256(diff).hexdigest() != pin['sha256']:
+        raise ValueError(f'{tag}: patch checksum mismatch')
+    if destination.exists():
+        if destination.is_symlink() or tree_hash(destination) != pin['tree_sha256']:
+            raise ValueError(f'{destination}: modified patched source; move it aside and rerun')
+    else:
+        with tempfile.TemporaryDirectory(dir=source.parent, prefix=f'.{tag}-') as tmp:
+            staged = Path(tmp) / 'src'
+            shutil.copytree(source, staged, ignore=shutil.ignore_patterns('__pycache__'))
+            subprocess.run(['patch', '--batch', '--forward', '--fuzz=0', '-p1'],
+                           cwd=staged, input=diff, check=True)
+            if tree_hash(staged) != pin['tree_sha256']:
+                raise ValueError(f'{tag}: patched source checksum mismatch')
+            staged.rename(destination)
+    print(f'Verified {destination.name}: {pin["revision"]}')
+    return destination
+
+
 def seccomp():
     pin = LOCK['seccomp']
     path = CACHE / 'seccomp-io-uring.json'
@@ -74,6 +100,8 @@ def seccomp():
 
 if __name__ == '__main__':
     pin = LOCK['recipe']
-    stage_source(CACHE / f"upstream-{pin['revision'][:8]}", pin, LOCK['source_tree_sha256'])
+    source = CACHE / f"upstream-{pin['revision'][:8]}"
+    stage_source(source, pin, LOCK['source_tree_sha256'])
+    stage_dmr(source, LOCK['dmr_patch'], ROOT / 'patches/deepseek41')
     seccomp()
     print('Build sources ready. No model download or Docker operation.')
