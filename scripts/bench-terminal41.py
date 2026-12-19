@@ -3,22 +3,25 @@
 # requires-python = ">=3.12,<3.13"
 # dependencies = ["harbor==0.30.0", "litellm==1.114.2"]
 # ///
-"""Run a fixed CPU subset of Terminal-Bench 4.1.1 on a separate Docker host.
+"""Run Terminal-Bench 4.1.1 (CPU subset or full 66-task suite including GPU tasks) on a Docker host.
 
-Use a disposable Linux machine with uv, Docker and Compose v2. The current
-user must be able to run Docker. The tasks can use the network. Keep the
-host isolated from secrets and from management services. Harbor downloads
-public tasks and images. Only the host-side Terminus 2 agent needs the LLM.
+Use a Linux machine with uv, Docker and Compose v2 (plus NVIDIA Container
+Toolkit for GPU tasks). The current user must be able to run Docker. The tasks
+can use the network. Keep the host isolated from secrets and from management
+services. Harbor downloads public tasks and images. Only the host-side
+Terminus 2 agent needs the LLM.
 
     export TB_BASE_URL=http://192.168.207.151:8910/v1  # replace with head
     # For an authenticated server, set TB_API_KEY on this host.
-    ./scripts/bench-terminal41.py --dry-run cpu10  # Hub metadata only
+    ./scripts/bench-terminal41.py --dry-run all    # Hub metadata only (66 tasks)
     ./scripts/bench-terminal41.py check            # Docker, API, Harbor
     ./scripts/bench-terminal41.py smoke            # one real task
-    ./scripts/bench-terminal41.py cpu10            # includes smoke
+    ./scripts/bench-terminal41.py cpu10            # 10 CPU-only tasks
+    ./scripts/bench-terminal41.py all              # all 66 tasks (incl. GPU)
+    ./scripts/bench-terminal41.py --resume <job>   # resume an interrupted job
 
 For a repeatable comparison, keep the same tasks, agent and limits.
-Results are local subset scores, not official Claude Code leaderboard scores.
+Results are local scores, not official Claude Code leaderboard scores.
 """
 
 import argparse
@@ -68,17 +71,21 @@ def check_host(base, model, key):
     print(f"Docker, Compose and model listing OK: {model}", flush=True)
 
 
-def harbor_command(args, tasks, job, dry):
+def harbor_bin():
     # Run the CLI from the script's uv environment, even with another Harbor on PATH.
     harbor = Path(sys.executable).with_name("harbor")
     if not harbor.is_file():
         raise SystemExit("Run with uv run --script scripts/bench-terminal41.py ...")
+    return str(harbor)
+
+
+def harbor_command(args, tasks, job, dry):
     cmd = [
-        str(harbor), "run", "--dataset", DATASET, "--env", "docker",
+        harbor_bin(), "run", "--dataset", DATASET, "--env", "docker",
         "--agent", "terminus-2", "--model", "openai/" + args.model,
         "--base-url", args.base_url, "--api-format", "openai_chat_completions",
         "--api-key-name", "TB_API_KEY", "--n-samples", str(args.samples),
-        "--n-concurrent", str(args.concurrency), "--max-retries", "0",
+        "--n-concurrent", str(args.concurrency), "--max-retries", str(args.max_retries),
         "--jobs-dir", str(JOBS), "--job-name", job,
     ]
     settings = {
@@ -100,10 +107,19 @@ def harbor_command(args, tasks, job, dry):
     }
     for name, value in settings.items():
         cmd.extend(["--agent-kwarg", name + "=" + json.dumps(value, separators=(",", ":"))])
-    for name in tasks:
-        cmd.extend(["--include-task-name", "terminal-bench/" + name])
+    if tasks is not None:
+        for name in tasks:
+            task_ref = name if "/" in name else "terminal-bench/" + name
+            cmd.extend(["--include-task-name", task_ref])
     if dry:
         cmd.append("--dry-run")
+    return cmd
+
+
+def harbor_resume_command(job_dir, filter_error_types):
+    cmd = [harbor_bin(), "jobs", "resume", "-p", str(job_dir)]
+    for err_type in filter_error_types:
+        cmd.extend(["--filter-error-type", err_type])
     return cmd
 
 
@@ -111,11 +127,21 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("suite", choices=("check", "smoke", "cpu10", *CPU10), nargs="?", default="check")
+    parser.add_argument(
+        "suite", nargs="?", default="check",
+        help="check, smoke, cpu10, all (all 66 tasks incl. GPU), or a single task name",
+    )
     parser.add_argument("--base-url", default=os.getenv("TB_BASE_URL"), help="Head API URL ending in /v1")
     parser.add_argument("--model", default=os.getenv("TB_MODEL", MODEL), help="Served model ID")
     parser.add_argument("--samples", type=int, default=1, help="Attempts per task")
     parser.add_argument("--concurrency", type=int, default=1, help="Concurrent Docker trials")
+    parser.add_argument("--max-retries", type=int, default=0, help="Harbor trial retry limit")
+    parser.add_argument("--job-name", help="Custom Harbor job directory name under results/terminal-bench-4.1/")
+    parser.add_argument("--resume", help="Resume an existing job directory (path or job name)")
+    parser.add_argument(
+        "--filter-error-type", action="append", default=[],
+        help="With --resume, remove trials matching this error type before resuming (repeatable)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Validate Harbor config and task names only")
     args = parser.parse_args()
     if not args.base_url:
@@ -125,19 +151,41 @@ def main():
     if (url.scheme not in ("http", "https") or not url.hostname or url.username is not None
             or url.query or url.fragment or not url.path.endswith("/v1")):
         parser.error("Use an HTTP(S) /v1 URL without credentials, query or fragment.")
-    if not args.model or min(args.samples, args.concurrency) < 1:
-        parser.error("Specify a model and positive sample and concurrency counts.")
-    tasks = CPU10
-    if args.suite not in ("check", "cpu10"):
-        tasks = (CPU10[0] if args.suite == "smoke" else args.suite,)
-    dry = args.dry_run or args.suite == "check"
+    if not args.model or min(args.samples, args.concurrency) < 1 or args.max_retries < 0:
+        parser.error("Specify a model, positive sample/concurrency counts, and non-negative max-retries.")
+    if args.resume and args.dry_run:
+        parser.error("--resume cannot be combined with --dry-run.")
+    if args.filter_error_type and not args.resume:
+        parser.error("--filter-error-type requires --resume.")
+
     os.umask(0o077)
-    job = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ-") + args.suite
-    cmd = harbor_command(args, tasks, job, dry)
     env = os.environ.copy()
     for name in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE", "ANTHROPIC_API_KEY"):
         env.pop(name, None)
     key = env.get("TB_API_KEY") or "local-no-auth"
+
+    if args.resume:
+        dry = False
+        tasks = None
+        resume_path = Path(args.resume)
+        job_dir = resume_path if resume_path.is_dir() else JOBS / args.resume
+        if not (job_dir / "config.json").is_file():
+            raise SystemExit(f"Job config not found in {job_dir}")
+        cmd = harbor_resume_command(job_dir, args.filter_error_type)
+    else:
+        if args.suite in ("check", "all", "full"):
+            tasks = None
+        elif args.suite == "cpu10":
+            tasks = CPU10
+        elif args.suite == "smoke":
+            tasks = (CPU10[0],)
+        else:
+            tasks = (args.suite,)
+        dry = args.dry_run or args.suite == "check"
+        job = args.job_name or (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ-") + args.suite)
+        job_dir = JOBS / job
+        cmd = harbor_command(args, tasks, job, dry)
+
     # Harbor prints a partially masked credential during a dry run.
     env.update(TB_API_KEY="dry-run-placeholder" if dry else key,
                HARBOR_TELEMETRY="0", LITELLM_LOCAL_MODEL_COST_MAP="True")
@@ -146,20 +194,25 @@ def main():
             raise SystemExit("Docker CLI not found. Install Docker with Compose v2 on the benchmark host.")
         check_host(args.base_url, args.model, key)
     JOBS.mkdir(parents=True, exist_ok=True)
-    print(f"{DATASET} · {len(tasks)} task(s) × {args.samples} · {args.base_url}", flush=True)
-    if not dry:
-        print(f"Results: {JOBS / job}", flush=True)
+    if args.resume:
+        print(f"Resuming {job_dir} · {args.base_url}", flush=True)
+    else:
+        task_label = "all" if tasks is None else f"{len(tasks)}"
+        print(f"{DATASET} · {task_label} task(s) × {args.samples} · concurrency={args.concurrency} · {args.base_url}", flush=True)
+        if not dry:
+            print(f"Results: {job_dir}", flush=True)
     subprocess.run(cmd, cwd=JOBS, env=env, check=True)
     if not dry:
-        result = JOBS / job / "result.json"
-        stats = json.loads(result.read_text())["stats"]
+        result = job_dir / "result.json"
+        data = json.loads(result.read_text())
+        stats = data["stats"]
         graded = sum(v["n_trials"] for v in stats["evals"].values())
-        expected = len(tasks) * args.samples
+        expected = len(tasks) * args.samples if tasks is not None else data["n_total_trials"]
         print(f"Graded {graded}/{expected}, errors {stats['n_errored_trials']}. See {result}")
-        if stats["n_errored_trials"] or graded != expected or stats["n_completed_trials"] != expected:
-            raise SystemExit("Incomplete evaluation. Inspect the trial logs before comparing scores.")
         for evaluation in stats["evals"].values():
             print("Harbor metrics:", json.dumps(evaluation["metrics"]))
+        if stats["n_errored_trials"] or graded != expected or stats["n_completed_trials"] != expected:
+            raise SystemExit("Incomplete evaluation. Inspect the trial logs before comparing scores.")
 
 
 if __name__ == "__main__":
