@@ -237,7 +237,9 @@ def check_packed(directory, rank):
         if path.stat().st_size != 4096 + (hi - lo) * 264:
             raise ValueError(f'Incomplete Engram pack: {path}')
     receipt = json.loads((Path(directory) / f'provenance-r{rank}.json').read_text())
-    if receipt != dict(model=LOCK['model'], recipe=LOCK['recipe'], rank=rank):
+    # Only the packer may differ. Older images bind-mount this file with a v1.2 lock.
+    recipes = [LOCK['recipe'], *LOCK.get('compatible_pack_recipes', [])]
+    if not any(receipt == dict(model=LOCK['model'], recipe=recipe, rank=rank) for recipe in recipes):
         raise ValueError('Pack provenance differs; prepare from the selected checkpoint')
 
 

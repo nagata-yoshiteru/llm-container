@@ -24,13 +24,14 @@ def tree_hash(root):
     return digest.hexdigest()
 
 
-def stage_source(destination, pin):
+def stage_source(destination, pin, expected_tree):
     cache = destination.parent
     cache.mkdir(parents=True, exist_ok=True)
     name = destination.name
     receipt = cache / f'{name}.json'
     if destination.exists():
-        if not receipt.exists() or json.loads(receipt.read_text()) != dict(pin, tree_sha256=tree_hash(destination)):
+        if (not receipt.exists() or json.loads(receipt.read_text()) != dict(pin, tree_sha256=expected_tree)
+                or tree_hash(destination) != expected_tree):
             raise ValueError(f'{destination}: missing/different receipt or modified source; move it aside and rerun')
         print(f'Verified {name}: {pin["revision"]}')
         return
@@ -48,6 +49,8 @@ def stage_source(destination, pin):
                 member.name = relative
                 archive.extract(member, temp, filter='data')
         checksum = tree_hash(temp)
+        if checksum != expected_tree:
+            raise ValueError(f'{name}: extracted source checksum mismatch')
         temp.rename(destination)
         receipt.write_text(json.dumps(dict(pin, tree_sha256=checksum), indent=2) + '\n')
     finally:
@@ -70,6 +73,7 @@ def seccomp():
 
 
 if __name__ == '__main__':
-    stage_source(CACHE / 'upstream', LOCK['recipe'])
+    pin = LOCK['recipe']
+    stage_source(CACHE / f"upstream-{pin['revision'][:8]}", pin, LOCK['source_tree_sha256'])
     seccomp()
     print('Build sources ready. No model download or Docker operation.')

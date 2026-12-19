@@ -35,7 +35,11 @@ FLEET_FILE=/tmp/fleet.conf
 PORT=$HOST_PORT
 LISTEN_ADDRS="127.0.0.1 $HEAD_NODE_IP"
 CF_MLP_FILE=/opt/mia/cfmlp_cml.bin
+# Keep the host daemon, its key and remote vision out of the rank containers.
+ATTIC=0
+VISION_HOST=
 VISION_PORT=18950
+MAX_TOKENS=32768  # Preserve the v1.2 per-request cap.
 AUTO_DOWNLOAD=0
 load_config
 build_service_env
@@ -52,10 +56,12 @@ if [[ -n ${DS_API_KEY:-} ]]; then
     front_args+=(--api-key-file /tmp/ds-api-key)
     unset DS_API_KEY
 fi
+addresses=$(python3 -BS "$cfg" listen-addrs)
+[[ -n $addresses ]] || { echo "No API listen addresses" >&2; exit 1; }
 listen_args=()
 while IFS= read -r addr; do
     [[ -n $addr ]] && listen_args+=(--listen "$addr")
-done < <(python3 -BS "$cfg" listen-addrs)
+done <<< "$addresses"
 echo "dsfront listening on: ${listen_args[*]}"
 "${engine[@]}" &
 engine_pid=$!

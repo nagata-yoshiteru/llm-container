@@ -1,94 +1,176 @@
-# DeepSeek V4.1 Flash 1214 DERISKED / DGX Spark 4台リング
+# DeepSeek V4.1 Flash 1214 DERISKED を DGX Spark 4台で動かす
 
-[MiaAI-Lab v1.2](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks/tree/69c70358cf9db869623f98299aca9d4e7c4223a4) の `dsgb10_rank` と `dsfront` で [Blackfrost-Research の 1214 DERISKED FP8](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8/tree/aa4197369d1c97db667bf5ae2f0cdd40b8489311) を配信する。上流の `start-switchless.sh` と同じ引数生成を利用し、各台のプロセスは Compose で管理する。コンテナに SSH 鍵は不要。
+[MiaAI-Lab v1.6](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks/tree/b338f887fa36a5d562d135f04c4b956a63e9d636) と [Blackfrost-Research の FP8 モデル](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8/tree/aa4197369d1c97db667bf5ae2f0cdd40b8489311) を使い、4台を直結したリングで OpenAI Chat Completions と Anthropic Messages を提供する。
 
-- 管理 LAN の head と localhost のポート `8910` で OpenAI Chat Completions、Anthropic Messages、`/v1/models`、`/health`、`/metrics` を提供する（`dsfront` は仕様上ワイルドカードアドレスへのバインドを拒否するため、Tailscale 等ほかのインターフェース経由でも API を受ける場合は `.env` に `LISTEN_IFACES=tailscale0` または `EXTRA_LISTEN_IPS` を指定する）。Ergo の `/v1/responses` や独自プロキシの機能は含まない。`DS_API_KEY` を空にすると認証なし。設定時は Bearer または `x-api-key` を使う。
-- このリポジトリの既定値は `SLOTS=8`、`BIG_SLOTS=8` で、全8枠がそれぞれ 1,048,576 トークンに対応する。各 rank の DSW は 77,719,715,840 バイト（72.38 GiB）。実行用 KV は約7 GiB/台で、上流の16枠設定より約7 GiB/台少ない。セッションキャッシュの容量は起動時に4台の空きメモリから自動で決まる。
-- [Mia-AiLab EXL3 2.9bpw](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw) はこの Blackfrost 版を量子化したもの。41 shard の `.trellis`、`.mul1` 等は上流の `engine/weights/plan.cpp` の分割規則に合わない。変換には行列の復元、分割された `wo_a` の結合、FP8/MXFP4 への再量子化、外部 Engram の補完と精度検証が必要。EXL3 を直接使うにはローダーと演算カーネルの移植も必要になる。この構成は量子化元の48 shardを使う。
+既定ではテキストのみ、8並列、各枠のコンテキストは 1,048,576 トークン、1リクエストの生成上限は 32,768 トークン。API は head のポート `8910` で待ち受ける。
 
-## 配線
+## 1. 各台を準備する
 
-| rank | Compose profile | f0 の相手 | f1 の相手 |
-| ---: | --- | --- | --- |
-| 0 | head | worker1 f1 | worker3 f0 |
-| 1 | worker1 | worker2 f1 | head f0 |
-| 2 | worker2 | worker3 f1 | worker1 f0 |
-| 3 | worker3 | head f1 | worker2 f0 |
+- DGX Spark 4台に NVIDIA ドライバー、Docker Engine、Compose v2（GPU と追加ビルドコンテキスト対応）、NVIDIA Container Toolkit を用意する。
+- カーネルは KHO 無効、io_uring 有効で使用する。KHO はカーネル既定で無効、または起動引数 `kho=off` が必要。起動前の空きメモリは各台 110 GiB 以上を確保する。
+- 元のモデルを置く台には約 475 GiB、各台に変換済みの重みと Engram 用に約 120 GiB が必要。別途 Docker イメージ、ビルドキャッシュ、セッション保存用の空き容量を確保する。
 
-光ポートはMTU 9000を使う。`.env` の `NCCL_IB_ADDR_RANGE` にRoCE用の /21 を指定し、先頭から8個の /24 に分割する。各rankのf0には、rank順に4・2・6・0番目（0起算）の /24 とその次の /24 を割り当てる。対向のf1も同じ2つのサブネットを使う。ホスト部はrank順に1・3・2・4。
-
-## ファイルの準備
-
-各台で同じブランチを使う。旧モデルの `.env` は切り替え前に各台で退避し、`.env.example` を基に4台共通の `.env` を作る。`*_NODE_IP` は管理 LAN の IPv4、`NCCL_IB_ADDR_RANGE` は直結用の /21。Ergo の `ROCE_ADDR_RANGE` と `ROCE_GID_INDEX` はここでは `NCCL_IB_ADDR_RANGE` と `NCCL_IB_GID_INDEX` に対応する。後者は空欄で自動検出。各台で KHO を無効にする。上流が使う `kho=off` の明示指定に加え、起動引数に指定がなく実行中のカーネル構成で既定無効と確認できる場合も許容する。Docker には NVIDIA Container Toolkit と Compose v2 が必要。
+以下は Ubuntu 24.04 と Bash での例。各台で同じコミットを使用し、以降のコマンドはリポジトリのルートで実行する。
 
 ```bash
-# 各台で実行。ソースと io_uring 用 seccomp 設定を SHA-256 で照合
-python3 scripts/prepare-deepseek41-tp4.py
-python3 scripts/test-deepseek41-config.py  # PyYAML が必要
-# モデルを取得する台で実行。旧 .env のまま先行取得するときは --example を追加
-./scripts/fetch-model.sh
+sudo apt-get update
+sudo apt-get install -y git python3 python3-venv python3-yaml nftables iproute2 iputils-ping rsync curl nano
+mkdir -p ~/repos
+cd ~/repos
+git clone --single-branch --branch DGX-Spark-4-RING/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8 \
+  https://github.com/nagata-yoshiteru/llm-container.git
+cd llm-container
+git rev-parse HEAD
+nvidia-smi
+sudo docker compose version
 ```
 
-`MODEL_PATH` に約475 GiB。取得したファイルは10GbE管理 LAN で他の台へコピーできる。配布時は Hugging Face の `.cache/` を除き、各台で `(cd "$MODEL_PATH" && sha256sum -c --ignore-missing SHA256SUMS)` と48 shardの存在を確認する。変換済みファイルだけを置く台では元のチェックポイントは不要。
+## 2. 配線とアドレスを設定する
 
-## ビルドと変換
+管理 LAN は各台に異なる IPv4 を割り当てる。直結用の光ケーブルは各台の f0 を次の台の f1 に接続し、worker3 の f0 を head の f1 に戻す。1本のケーブルにつき2つのネットワークを使う。
 
-各ホストの役割を表に合わせる。変換は GPU を使用し、最後の CRC 検証で約72 GiBの重みをロードする。稼働中モデルと同時に実行せず、旧コンテナを停止してから行う。`PACKED_PATH` は今回専用の空ディレクトリから始め、各台に DSW と Engram 約120 GiB、別途イメージ、セッション用の空き容量を確保する。
+下表は `NCCL_IB_ADDR_RANGE=10.40.0.0/21` の例。管理 LAN と重ならない範囲を選び、各インターフェースに **IPv4 を1つずつ、プレフィックス長 /24、MTU 9000** で設定する。列の順序は `.env.example` の `ROCE_IF_NAME` と `IB_HCA_NAME` に合わせる。
+
+| role | rank | f0 の相手 | f0 root0 | f0 root1 | f1 root0 | f1 root1 |
+| --- | ---: | --- | --- | --- | --- | --- |
+| head | 0 | worker1 | 10.40.4.1 | 10.40.5.1 | 10.40.0.1 | 10.40.1.1 |
+| worker1 | 1 | worker2 | 10.40.2.3 | 10.40.3.3 | 10.40.4.3 | 10.40.5.3 |
+| worker2 | 2 | worker3 | 10.40.6.2 | 10.40.7.2 | 10.40.2.2 | 10.40.3.2 |
+| worker3 | 3 | head | 10.40.0.4 | 10.40.1.4 | 10.40.6.4 | 10.40.7.4 |
+
+## 3. 各台で設定とネットワークを確認する
+
+`role` をその台の役割に合わせる。以降も同じシェルを使い、接続し直した場合は `role` と `rank` を再設定する。
 
 ```bash
-role=head                         # head / worker1 / worker2 / worker3
+role=head  # head / worker1 / worker2 / worker3
 case "$role" in head) rank=0 ;; worker[123]) rank=${role#worker} ;; *) exit 1 ;; esac
+ip -br -4 addr
+ip -br link
+ls /sys/class/infiniband
+install -m 600 .env.example .env
+nano .env
+```
+
+| 設定 | 入力内容 |
+| --- | --- |
+| `HEAD_NODE_IP`、`WORKER1_NODE_IP` ～ `WORKER3_NODE_IP` | 各台の管理 LAN の IPv4。4台で同じ対応表を使う |
+| `NCCL_IB_ADDR_RANGE` | 直結用の /21。上表の場合は `10.40.0.0/21` |
+| `ROCE_IF_NAME`、`IB_HCA_NAME` | 各台のネットワークデバイスと RDMA デバイスを表の順に指定 |
+| `NCCL_IB_GID_INDEX` | 空欄で RoCEv2 の IPv4 GID を自動検出 |
+| `DS_UID`、`DS_GID` | ホスト上の他の用途と重複しない専用 ID。既定は両方 `61234` |
+| `DS_API_KEY` | head で設定する。空欄では認証なし。管理 LAN から利用する場合も設定を推奨 |
+| `LISTEN_IFACES`、`EXTRA_LISTEN_IPS` | head で localhost と管理 LAN に追加する待受先。Tailscale を使う場合は `LISTEN_IFACES=tailscale0` |
+
+画像・動画を使う場合は、この段階で全台の `.env` に `VISION=1` を設定する。
+
+全台の配線とアドレス設定が済んだら、各台で次を実行する。準備スクリプトは v1.6 のソースと io_uring 用 seccomp プロファイルを取得し、SHA-256 を照合する。
+
+```bash
+python3 scripts/prepare-deepseek41-tp4.py
+python3 scripts/test-deepseek41-config.py
 ./scripts/preflight.sh --role "$role" --network-only
 sudo docker compose --profile "$role" config --quiet
 sudo docker compose --profile "$role" build "$role"
-mkdir -p "$(sed -n 's/^PACKED_PATH=//p' .env)"
+```
+
+## 4. モデルを取得して配布する
+
+head で固定リビジョンのモデルを取得する。`fetch-model.sh` が48個の重みファイルと設定を検査する。
+
+```bash
+python3 -m venv venv
+venv/bin/python -m pip install huggingface_hub
+./scripts/fetch-model.sh
+```
+
+10GbE 管理 LAN でコピーする場合は、head から各 worker に SSH 接続できるようにする。以下は全台の配置先が `~/repos/llm-container` で、`MODEL_PATH` が既定値の場合の例。各 worker で `./scripts/fetch-model.sh` を実行して個別に取得することもできる。
+
+```bash
+model_dir=$(sed -n 's/^MODEL_PATH=//p' .env)
+for ip in $(sed -n 's/^WORKER[123]_NODE_IP=//p' .env); do
+  rsync -a --partial --info=progress2 --exclude='.cache/' --mkpath \
+    "$model_dir/" "$ip:repos/llm-container/$model_dir/" || break
+done
+```
+
+元のモデルを置いた各台で、48個の重みが揃っていることと配布元のチェックサムを確認する。照合に失敗した場合は変換に進まない。
+
+```bash
+model_dir=$(sed -n 's/^MODEL_PATH=//p' .env)
+(
+  cd "$model_dir" || exit 1
+  test "$(find . -maxdepth 1 -name 'model-*-of-00048.safetensors' | wc -l)" -eq 48 &&
+    sha256sum -c --ignore-missing SHA256SUMS
+)
+```
+
+## 5. 各 rank の重みを変換する
+
+ほかの GPU ワークロードを停止し、`PACKED_PATH` には空のディレクトリを使う。各台で自分の rank だけを変換する。変換コンテナはネットワークを使わず、最後に GPU へ重みをロードして CRC を検証する。
+
+```bash
+packed_dir=$(sed -n 's/^PACKED_PATH=//p' .env)
+mkdir -p "$packed_dir"
 sudo docker compose --profile pack run --rm -e NODE_RANK="$rank" pack
 ```
 
-元の重みを保存できない台の分は、余裕のある台で別の出力先を指定して作成できる。例えば rank 3 の場合は以下を実行し、出力ディレクトリの内容だけを worker3 の `PACKED_PATH` に同期する。worker3 もビルドと preflight は必要。
+元のモデルを置けない worker がある場合は、その rank の分を head で別のディレクトリに変換し、生成物だけを転送する。次は worker3 の例。worker3 側の変換は省略できる。
 
 ```bash
-mkdir -p ./models/ds1214-stage-r3
-sudo env PACKED_PATH=./models/ds1214-stage-r3 docker compose --profile pack run --rm -e NODE_RANK=3 pack
+stage=./models/ds1214-stage-r3
+mkdir -p "$stage"
+sudo env PACKED_PATH="$stage" docker compose --profile pack run --rm -e NODE_RANK=3 pack
+ip=$(sed -n 's/^WORKER3_NODE_IP=//p' .env)
+dest=$(sed -n 's/^PACKED_PATH=//p' .env)
+rsync -a --partial --info=progress2 --mkpath "$stage/" "$ip:repos/llm-container/$dest/" &&
+  (cd "$stage" && sha256sum -- *.dsw *.bin *.json) | ssh "$ip" "cd repos/llm-container/$dest && sha256sum -c -"
 ```
 
-変換では上流の `dsw_convert`、`dsw_verify`、`engram_pack`、`dsw_load --verify-crc` を使用。起動時は DSW の rank・形式・長さ、Engram 2本の範囲、tokenizer、ハッシュマップ、変換記録を照合する。ヘッダー検査だけで全データの完全性は保証できないので、コピー時のチェックサムも照合する。
+## 6. 各台で外向き通信を制限し、起動前検査を行う
 
-## 起動と確認
+配信用の rank は専用の非 root UID で動作し、変換済みの重みを読み取り専用でマウントする。`apply` でファイル権限を整え、専用 UID の外向き通信を nftables で制限する。許可するのはループバック、直結用の4インターフェース、確立済みの接続への返信と関連通信。新規の外部接続や DNS 問い合わせは遮断する。
 
-全台の `./scripts/preflight.sh --role "$role"` が成功したら、4台それぞれで以下を実行する。各 rank は相互接続を待つため、head の準備完了を待たず全台の起動を指示する。Compose プロジェクト名は `llm-ds1214`。
+```bash
+./scripts/egress-firewall.sh render
+sudo ./scripts/egress-firewall.sh apply
+sudo ./scripts/egress-firewall.sh status
+./scripts/preflight.sh --role "$role"
+```
+
+`status` で対象 UID、インターフェース、末尾の `counter drop` を確認する。ホスト再起動時はルールを永続化するか、配信開始前に `apply` を再実行する。全台で preflight が `PASS` になってから起動する。
+
+## 7. 起動する
+
+**`VISION=1` の場合のみ**、配信開始前に head で以下を実行する。エンコーダーは head の元のモデルを読み、`127.0.0.1:18950` で待ち受ける。
+
+```bash
+sudo docker compose --profile vision build vision
+sudo docker compose --profile vision up -d --no-build vision
+```
+
+**4台それぞれで** 次を実行する。各 rank は相互接続を待つため、head の起動完了を待たずに worker も起動する。
 
 ```bash
 sudo docker compose --profile "$role" up -d --no-build "$role"
 sudo docker compose --profile "$role" logs -f "$role"
 ```
 
-画像・動画を使う場合は `.env` の `VISION=1` を設定し、head で配信開始前に `sudo docker compose --profile vision build vision` と `sudo docker compose --profile vision up -d --no-build vision` を実行する。上流のエンコーダーが head の元の重みを読み、`127.0.0.1:18950` で待ち受ける。初期設定はテキストのみ。
+head のログで `rank 0: ready` と `engine: connected` を確認する。`kept between requests` はリクエスト間で再利用できるセッションキャッシュの容量を示す。ログ表示は Ctrl+C で終了できる。
 
-head で認証なしの場合の動作確認例。
+## 8. head で応答を確認する
+
+以下は既定のポートとモデル名を使う例。認証を有効にした場合は入力欄に API キーを入力する。無効の場合は空のまま Enter を押す。
 
 ```bash
 curl -fsS http://127.0.0.1:8910/health
-curl -fsS http://127.0.0.1:8910/v1/models
-curl -fsS http://127.0.0.1:8910/v1/chat/completions \
+read -rsp 'API key: ' key
+echo
+printf 'Authorization: Bearer %s\n' "$key" | curl -fsS -H @- http://127.0.0.1:8910/v1/models
+printf 'Authorization: Bearer %s\n' "$key" | curl -fsS -H @- http://127.0.0.1:8910/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"DeepSeek-V4.1-Flash-1214-DERISKED-FP8","messages":[{"role":"user","content":"19+23? Reply with the number."}],"max_tokens":32,"chat_template_kwargs":{"thinking":false}}'
+unset key
 ```
 
-停止は各台で `sudo docker compose --profile "$role" stop "$role"`。画像・動画を有効にした場合は head で `sudo docker compose --profile vision stop vision` も実行する。Ergo へ戻すときは全台停止後に元のブランチと各台の退避済み `.env` を復元する。旧モデルの重みと状態は別ディレクトリに残る。
-
-## 外向き通信の制限（egress 隔離）
-
-各 rank コンテナは専用非 root UID（既定 `DS_UID=61234`, `DS_GID=61234`）で起動する。各ホストで `scripts/egress-firewall.sh` を適用すると、この UID からの外向きパケットを次の 3 つだけに制限し、新規アウトバウンド接続や DNS 問い合わせをカーネル側（`nftables`）で遮断・カウントする。
-
-1. ループバック（`lo`：ヘルスチェック・任意構成の head ローカル vision エンコーダー）
-2. 4 本の直結光ポート（`ROCE_IF_NAME`：RoCEv2 RDMA とリング初期化 TCP）
-3. 受信済み API リクエストへの返信パケットのみ（`ct state established,related`）
-
-```bash
-./scripts/egress-firewall.sh render        # 適用される nftables ルールを確認（sudo 不要）
-sudo ./scripts/egress-firewall.sh apply    # 権限整備（runtime / packed / scripts）+ nftables 適用
-sudo ./scripts/egress-firewall.sh status   # 適用ルールとドロップカウンタ確認
-```
-
-ホスト再起動後も維持する場合は `./scripts/egress-firewall.sh render` の出力を `/etc/nftables.conf` へ含めるか、起動時に `apply` を実行する。解除は `sudo ./scripts/egress-firewall.sh remove`。
+`/health` が `ok` を返し、モデル一覧に指定のモデルが表示され、チャットで `42` が返ればセットアップ完了。

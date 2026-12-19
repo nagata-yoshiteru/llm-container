@@ -27,7 +27,7 @@ x-env: &env
 x-image: &image
   image: ${DS_IMAGE:?Prepare .env for DeepSeek 1214 first}
   build:
-    context: ./.cache/ds1214-tp4/upstream
+    context: ./.cache/ds1214-tp4/upstream-b338f887
     dockerfile: ../../../Dockerfile.deepseek41
     additional_contexts:
       local_patches: ./patches/deepseek41
@@ -70,9 +70,9 @@ x-rank: &rank
 services:
   vision:
     profiles: [vision]
-    image: llm-dsgb10-vision:1214-69c70358
+    image: llm-dsgb10-vision:1214-b338f887
     build:
-      context: ./.cache/ds1214-tp4/upstream
+      context: ./.cache/ds1214-tp4/upstream-b338f887
       dockerfile: ../../../Dockerfile.deepseek41
       target: vision
     pull_policy: never

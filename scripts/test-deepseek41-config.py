@@ -27,6 +27,10 @@ class Configuration(unittest.TestCase):
 
     def test_profiles_and_runtime_contract(self):
         compose = yaml.safe_load((ROOT / 'docker-compose.yml').read_text())
+        rev = LOCK['recipe']['revision'][:8]
+        self.assertEqual(self.env['DS_IMAGE'], f'llm-dsgb10:1214-{rev}')
+        for service in compose['services'].values():
+            self.assertEqual(service['build']['context'], f'./.cache/ds1214-tp4/upstream-{rev}')
         for rank, role in enumerate(ROLES):
             service = compose['services'][role]
             self.assertEqual(service['profiles'], [role])
@@ -38,12 +42,16 @@ class Configuration(unittest.TestCase):
             check_settings(env)
             self.assertEqual(service['network_mode'], 'host')
             self.assertEqual(service['user'], '${DS_UID:-61234}:${DS_GID:-61234}')
+            self.assertEqual(service['cap_add'], ['IPC_LOCK'])
+            self.assertFalse(service.get('privileged'))
+            self.assertNotRegex(str(service['volumes']), r'docker\.sock|spark-attic|\.ssh')
             self.assertTrue(service['volumes'][0]['read_only'])
             self.assertEqual(service['volumes'][0]['target'], '/packed')
             self.assertFalse(service['volumes'][0]['bind']['create_host_path'])
             self.assertEqual('healthcheck' in service, rank == 0)
             self.assertIn('seccomp-io-uring.json', service['security_opt'][0])
         vision = compose['services']['vision']
+        self.assertEqual(vision['image'], f'llm-dsgb10-vision:1214-{rev}')
         self.assertEqual(vision['build']['target'], 'vision')
         self.assertTrue(vision['volumes'][0]['read_only'])
         pack = compose['services']['pack']
@@ -94,8 +102,19 @@ class Configuration(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 check_settings(dict(self.env, **{key: value}))
 
+    def test_cached_source_cannot_repin_itself(self):
+        prep = runpy.run_path(str(ROOT / 'scripts/prepare-deepseek41-tp4.py'))
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'upstream'
+            source.mkdir()
+            (source / 'file').write_text('changed')
+            receipt = dict(LOCK['recipe'], tree_sha256=prep['tree_hash'](source))
+            source.with_suffix('.json').write_text(json.dumps(receipt))
+            with self.assertRaisesRegex(ValueError, 'modified source'):
+                prep['stage_source'](source, LOCK['recipe'], LOCK['source_tree_sha256'])
+
     def test_pinned_recipe_arguments(self):
-        source = ROOT / '.cache/ds1214-tp4/upstream'
+        source = ROOT / '.cache/ds1214-tp4' / ("upstream-" + LOCK['recipe']['revision'][:8])
         if not source.exists():
             self.skipTest('Run scripts/prepare-deepseek41-tp4.py to check upstream flags')
         seccomp = source.parent / 'seccomp-io-uring.json'
@@ -106,8 +125,21 @@ class Configuration(unittest.TestCase):
             conf = Path(tmp) / 'fleet.conf'
             conf.write_text(fleet(self.env, '3'))
             args = args.replace('/opt/mia/scripts', str(source / 'scripts')).replace('/tmp/fleet.conf', str(conf))
-            args += 'printf "%s\\n" "${engine[@]}" "${front_args[@]}"'
+            args += 'printf "%s\\n" "${engine[@]}" "${front_args[@]}" "guard=$DSGB10_MEMORY_GUARD"'
             cmd = subprocess.check_output(['bash', '-euc', args], env=dict(self.env, rank='0', HOME=tmp), text=True)
+            vision = subprocess.check_output(['bash', '-euc', args], text=True,
+                env=dict(self.env, rank='0', HOME=tmp, VISION='1', VISION_HOST='remote', ATTIC='1'))
+        self.assertIn('--vision-addr\n127.0.0.1:18950\n', vision)
+        self.assertNotIn('--vision-addr', cmd)
+        for flags in (cmd, vision):
+            self.assertIn('guard=1\n', flags)
+            self.assertIn('SPARK_ATTIC=0\n', flags)
+            self.assertNotIn('SPARK_ATTIC_SOCK', flags)
+            self.assertNotIn('SPARK_ATTIC_KEY_FILE', flags)
+            self.assertNotIn('--listen', flags)
+            self.assertIn('--max-tokens\n32768\n', flags)
+        self.assertIn('--prefill-rows\n12288\n', cmd)
+        self.assertIn('--session-margin-gib\n2\n', cmd)
         self.assertIn('DSGB10_CF_MLP=/opt/mia/cfmlp_cml.bin', cmd)
         self.assertNotIn('DSGB10_RING_DIRECT', cmd)
         self.assertNotIn('DSGB10_RING_RSBAL', cmd)
@@ -153,6 +185,17 @@ class Configuration(unittest.TestCase):
             receipt.write_text(json.dumps(dict(model=LOCK['model'], recipe=LOCK['recipe'], rank=3)))
             check_packed(root, 3)
             self.assertEqual(check_hash.call_count, 2)
+            old, = LOCK['compatible_pack_recipes']
+            self.assertEqual(old['revision'], '69c70358cf9db869623f98299aca9d4e7c4223a4')
+            valid = dict(model=LOCK['model'], recipe=old, rank=3)
+            receipt.write_text(json.dumps(valid))
+            check_packed(root, 3)
+            for bad in (dict(valid, rank=2), dict(valid, model={}),
+                        dict(valid, recipe=dict(old, revision='main')),
+                        dict(valid, recipe=dict(old, sha256='0' * 64))):
+                receipt.write_text(json.dumps(bad))
+                with self.assertRaisesRegex(ValueError, 'provenance'):
+                    check_packed(root, 3)
             with self.assertRaises(FileNotFoundError):
                 check_packed(root, 0)
             receipt.write_text('{}')
