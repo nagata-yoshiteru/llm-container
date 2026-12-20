@@ -31,6 +31,7 @@ class Configuration(unittest.TestCase):
         pin = LOCK['dmr_patch']
         tag = f"{rev}-pr{pin['pull_request']}-{pin['revision'][:8]}"
         self.assertEqual(self.env['DS_IMAGE'], f'llm-dsgb10:1214-{tag}')
+        self.assertEqual(self.env['VISION'], '1')
         for name, service in compose['services'].items():
             context = rev if name == 'vision' else tag
             self.assertEqual(service['build']['context'], f'./.cache/ds1214-tp4/upstream-{context}')
@@ -38,6 +39,7 @@ class Configuration(unittest.TestCase):
             service = compose['services'][role]
             self.assertEqual(service['profiles'], [role])
             raw = service['environment']
+            self.assertEqual(raw['VISION'], '${VISION:-1}')
             self.assertNotIn('DSGB10_PF_W2_DMR', raw)
             self.assertEqual(raw['NODE_RANK'], str(rank))
             self.assertEqual('DS_API_KEY' in raw, rank == 0)
@@ -64,6 +66,16 @@ class Configuration(unittest.TestCase):
         self.assertTrue(pack['volumes'][0]['read_only'])
         self.assertEqual(pack['volumes'][1]['target'], '/packed')
         self.assertFalse(pack['volumes'][1].get('read_only'))
+
+    def test_vision_default_and_opt_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / '.env'
+            for line, expected in [('', '1'), ('VISION=', '1'), ('VISION=0', '0')]:
+                path.write_text(line)
+                self.assertEqual(read_env(path)['VISION'], expected)
+        with self.assertRaisesRegex(ValueError, 'reserved for the vision encoder'):
+            check_settings(dict(self.env, HOST_PORT='18950'))
+        check_settings(dict(self.env, VISION='0', HOST_PORT='18950'))
 
     def test_fleet(self):
         conf = dict(line.split('=') for line in fleet(self.env, '5').splitlines())
@@ -166,10 +178,12 @@ class Configuration(unittest.TestCase):
             conf.write_text(fleet(self.env, '3'))
             args = args.replace('/opt/mia/scripts', str(source / 'scripts')).replace('/tmp/fleet.conf', str(conf))
             args += 'printf "%s\\n" "${engine[@]}" "${front_args[@]}" "guard=$DSGB10_MEMORY_GUARD"'
-            cmd = subprocess.check_output(['bash', '-euc', args], env=dict(self.env, rank='0', HOME=tmp), text=True)
+            cmd = subprocess.check_output(['bash', '-euc', args], text=True,
+                env=dict(self.env, rank='0', HOME=tmp, VISION='0'))
             vision = subprocess.check_output(['bash', '-euc', args], text=True,
-                env=dict(self.env, rank='0', HOME=tmp, VISION='1', VISION_HOST='remote', ATTIC='1'))
+                env=dict(self.env, rank='0', HOME=tmp, VISION_HOST='remote', ATTIC='1'))
         self.assertIn('--vision-addr\n127.0.0.1:18950\n', vision)
+        self.assertIn('--session-margin-gib\n4\n', vision)
         self.assertNotIn('--vision-addr', cmd)
         for flags in (cmd, vision):
             self.assertIn('guard=1\n', flags)

@@ -2,7 +2,7 @@
 
 [MiaAI-Lab v1.6](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks/tree/b338f887fa36a5d562d135f04c4b956a63e9d636) と [Blackfrost-Research の FP8 モデル](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8/tree/aa4197369d1c97db667bf5ae2f0cdd40b8489311) を使い、4台を直結したリングで OpenAI Chat Completions と Anthropic Messages を提供する。
 
-既定ではテキストのみ、8並列、各枠のコンテキストは 1,048,576 トークン、1リクエストの生成上限は 32,768 トークン。API は head のポート `8910` で待ち受ける。
+標準構成ではテキスト・画像・動画を入力できる。動画は抽出したフレームを処理し、音声は扱わない。既定は8並列、各枠のコンテキストは 1,048,576 トークン、1リクエストの生成上限は 32,768 トークン。API は head のポート `8910` で待ち受ける。
 
 ## 1. 各台を準備する
 
@@ -62,7 +62,7 @@ nano .env
 | `DS_API_KEY` | head で設定する。空欄では認証なし。管理 LAN から利用する場合も設定を推奨 |
 | `LISTEN_IFACES`、`EXTRA_LISTEN_IPS` | head で localhost と管理 LAN に追加する待受先。Tailscale を使う場合は `LISTEN_IFACES=tailscale0` |
 
-画像・動画を使う場合は、この段階で全台の `.env` に `VISION=1` を設定する。
+全台で同じ `VISION` を使う。既定の `VISION=1` では、画像と動画の処理に使う元のモデルを変換後も head の `MODEL_PATH` に残す。テキスト専用で運用する場合は全台で `VISION=0` に設定する。
 
 全台の配線とアドレス設定が済んだら、各台で次を実行する。準備スクリプトは v1.6 のソースと io_uring 用 seccomp プロファイルを取得し、SHA-256 を照合する。
 
@@ -144,11 +144,18 @@ sudo ./scripts/egress-firewall.sh status
 
 ## 7. 起動する
 
-**`VISION=1` の場合のみ**、配信開始前に head で以下を実行する。エンコーダーは head の元のモデルを読み、`127.0.0.1:18950` で待ち受ける。
+**標準構成では、まず head で Vision エンコーダーを起動する。** `head` サービスを起動するだけではエンコーダーは起動しない。`VISION=0` の場合はこの手順を省略し、4台の起動に進む。
 
 ```bash
 sudo docker compose --profile vision build vision
-sudo docker compose --profile vision up -d --no-build vision
+```
+
+既存のテキスト配信から切り替える場合は、ビルド後に全台の `.env` に `VISION=1` を設定し、各台で `sudo docker compose --profile "$role" stop "$role"` を実行する。全 rank でセッション用のメモリ余裕が 2 GiB から 4 GiB に変わる。起動時に別の Compose ファイルでイメージを指定した場合は、停止と再作成にも同じ指定を使う。
+
+head で次を実行し、エンコーダーが `127.0.0.1:18950` で接続を受け付けるまで待つ。
+
+```bash
+sudo docker compose --profile vision up -d --no-build --wait --wait-timeout 180 vision
 ```
 
 **4台それぞれで** 次を実行する。各 rank は相互接続を待つため、head の起動完了を待たずに worker も起動する。
@@ -175,4 +182,12 @@ printf 'Authorization: Bearer %s\n' "$key" | curl -fsS -H @- http://127.0.0.1:89
 unset key
 ```
 
-`/health` が `ok` を返し、モデル一覧に指定のモデルが表示され、チャットで `42` が返ればセットアップ完了。
+`/health` が `ok` を返し、モデル一覧に指定のモデルが表示され、チャットで `42` が返ればテキスト配信の確認は完了。
+
+`VISION=1` の場合は head で画像の応答も確認する。次のコマンドは赤一色の PNG を生成し、`.env` のポート、モデル名、API キーを使ってローカルの `/v1/chat/completions` に送る。初回は画像用の重みを読み込むため時間がかかる。
+
+```bash
+python3 scripts/check-deepseek41-vision.py
+```
+
+`HTTP 200` と `red` が成功の目安。`400 image, audio and video input are not supported` なら、head が再作成されて `dsfront` に `--vision-addr 127.0.0.1:18950` が渡ったか確認する。エンコーダーへの接続に失敗した場合は `sudo docker compose --profile vision logs --tail 60 vision` で起動ログを確認する。

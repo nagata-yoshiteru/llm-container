@@ -83,6 +83,8 @@ def read_env(path=ROOT / '.env'):
         if value[:1] in ('"', "'") and value[-1:] == value[:1]:
             value = value[1:-1]
         values[key] = value
+    # Match Compose's ${VISION:-1} when preflight reads the host file directly.
+    values['VISION'] = values.get('VISION') or '1'
     return values
 
 
